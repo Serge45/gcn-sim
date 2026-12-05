@@ -1072,9 +1072,12 @@ struct Instruction {
     uint8_t  neg_hi     = 0;  // bits [2:0]: negate hi 16-bit
 };
 
+enum class TargetArch;
+
 // Decode one instruction at pc; returns decoded struct.
 // size_bytes is 4, 8, or 12 — caller advances PC by that amount.
 Instruction decode(const uint8_t* pc, bool is_gfx950 = false, bool is_gfx908 = false, bool is_gfx1201 = false);
+Instruction decode(const uint8_t* pc, TargetArch arch);
 
 const char* opcode_name(Opcode op);
 const char* format_name(InstFormat fmt);

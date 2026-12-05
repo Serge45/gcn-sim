@@ -789,3 +789,21 @@ TEST(P0ErrorHandling, MemoryManagerCheckAccessNoOverflow) {
     mm.UnregisterRegion(0x100000ULL);
     mm.SetStrictMode(prev_strict);
 }
+
+TEST(P2Modularization, DecodeTargetArchOverloadMatchesBoolOverload) {
+    // s_endpgm (0xBF810000) on GFX942 and GFX1201
+    uint8_t s_endpgm[4] = {0x00, 0x00, 0x81, 0xBF};
+    Instruction gfx942_bool = decode(s_endpgm, false, false, false);
+    Instruction gfx942_arch = decode(s_endpgm, TargetArch::GFX942);
+    EXPECT_EQ(gfx942_arch.opcode, gfx942_bool.opcode);
+    EXPECT_EQ(gfx942_arch.format, gfx942_bool.format);
+    EXPECT_EQ(gfx942_arch.size_bytes, gfx942_bool.size_bytes);
+
+    // GFX12 VOP1 v_mov_b32 v1, v0: 0x7E020300 (bit[31:25]=0111111, vdst=1, op=1, src0=256)
+    uint32_t gfx12_mov = 0x7E020300u;
+    Instruction gfx12_bool = decode(reinterpret_cast<const uint8_t*>(&gfx12_mov), false, false, true);
+    Instruction gfx12_arch = decode(reinterpret_cast<const uint8_t*>(&gfx12_mov), TargetArch::GFX1201);
+    EXPECT_EQ(gfx12_arch.opcode, gfx12_bool.opcode);
+    EXPECT_EQ(gfx12_arch.format, gfx12_bool.format);
+    EXPECT_EQ(gfx12_arch.size_bytes, gfx12_bool.size_bytes);
+}

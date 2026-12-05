@@ -329,3 +329,20 @@ TEST_F(HipRuntimeTest, HipLastErrorTracking) {
     EXPECT_EQ(hipPeekAtLastError(), gcnsim::hipSuccess);
     EXPECT_EQ(hipGetLastError(), gcnsim::hipSuccess);
 }
+
+TEST_F(HipRuntimeTest, HostRegisterAndUnregisterStrictMode) {
+    auto& mm = gcnsim::MemoryManager::Get();
+    bool prev_strict = mm.IsStrictMode();
+    mm.SetStrictMode(true);
+
+    alignas(16) uint8_t host_buf[256] = {};
+    uint64_t addr = reinterpret_cast<uint64_t>(host_buf);
+
+    EXPECT_EQ(hipHostRegister(host_buf, sizeof(host_buf), 0), gcnsim::hipSuccess);
+    EXPECT_TRUE(mm.CheckAccess(addr, 16));
+
+    EXPECT_EQ(hipHostUnregister(host_buf), gcnsim::hipSuccess);
+    EXPECT_THROW(mm.CheckAccess(addr, 16), gcnsim::MemoryFaultException);
+
+    mm.SetStrictMode(prev_strict);
+}

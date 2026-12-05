@@ -11,7 +11,9 @@ find_program(AMDGPU_CLANG clang HINTS /opt/rocm/llvm/bin)
 add_library(gcnsim SHARED
     src/elf_loader.cpp
     src/metadata_parser.cpp
-    src/isa_decoder.cpp
+    src/decoder/decoder_gfx9.cpp
+    src/decoder/decoder_gfx12.cpp
+    src/decoder/opcode_names.cpp
     src/executor/wave_runner.cpp
     src/executor/exec_scalar.cpp
     src/executor/exec_smem.cpp
@@ -35,7 +37,11 @@ target_link_libraries(gcnsim PRIVATE yaml-cpp)
 target_compile_options(gcnsim PRIVATE -Wall -Wextra -Werror=invalid-offsetof -Werror=return-type)
 
 add_library(gcnsim_hip SHARED
-    src/hijack/hip_hijack.cpp)
+    src/hijack/hip_hijack.cpp
+    src/hijack/hip_memory.cpp
+    src/hijack/hip_device_perf.cpp
+    src/hijack/hip_module.cpp
+    src/hijack/hip_launch.cpp)
 
 target_include_directories(gcnsim_hip
     PUBLIC  include)
