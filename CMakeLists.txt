@@ -12,7 +12,14 @@ add_library(gcnsim SHARED
     src/elf_loader.cpp
     src/metadata_parser.cpp
     src/isa_decoder.cpp
-    src/isa_executor.cpp
+    src/executor/wave_runner.cpp
+    src/executor/exec_scalar.cpp
+    src/executor/exec_smem.cpp
+    src/executor/exec_valu.cpp
+    src/executor/exec_valu_ext.cpp
+    src/executor/exec_vmem.cpp
+    src/executor/exec_ds.cpp
+    src/executor/exec_mfma_wmma.cpp
     src/wavefront.cpp
     src/execution_engine.cpp
     src/gcnsim_api.cpp
