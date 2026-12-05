@@ -54,7 +54,7 @@ public:
         if (strict_mode_) {
             std::lock_guard<std::mutex> lock(mutex_);
             for (const auto& r : regions_) {
-                if (addr >= r.base && (addr + size) <= (r.base + r.size)) {
+                if (addr >= r.base && size <= r.size && (addr - r.base) <= (r.size - size)) {
                     return true;
                 }
             }

@@ -20,6 +20,15 @@
 #include "gcnsim/debugger_core.h"
 
 
+static thread_local gcnsim::hipError_t g_last_error = gcnsim::hipSuccess;
+
+static inline gcnsim::hipError_t record_hip_error(gcnsim::hipError_t err) {
+    if (err != gcnsim::hipSuccess) {
+        g_last_error = err;
+    }
+    return err;
+}
+
 // Helper to resolve the original symbol from the next library in the link order (or via dlopen fallback)
 template<typename FuncPtr>
 static FuncPtr get_real_symbol(const char* name) {
@@ -37,7 +46,8 @@ static FuncPtr get_real_symbol(const char* name) {
 // Internal Debugger Integration
 // ---------------------------------------------------------------------------
 
-static bool attach_debugger_if_needed(const gcnsim::KernelInfo* ki, const gcnsim::LaunchConfig& cfg) {
+static bool attach_debugger_if_needed(const gcnsim::KernelInfo* ki, const gcnsim::LaunchConfig& cfg,
+                                      gcnsim::hipError_t* out_err = nullptr) {
     if (std::getenv("GCNSIM_DEBUG")) {
         gcnsim::Debugger db;
         db.kernel = *ki;
@@ -90,7 +100,13 @@ static bool attach_debugger_if_needed(const gcnsim::KernelInfo* ki, const gcnsim
         db.single_stepping = true; // start paused
         
         std::string err;
-        gcnsim::launch_kernel(*ki, db.cfg, err);
+        bool ok = gcnsim::launch_kernel(*ki, db.cfg, err);
+        if (!ok) {
+            std::cerr << "[gcnsim_hip] debugger launch_kernel failed: " << err << std::endl;
+            if (out_err) *out_err = record_hip_error(gcnsim::hipErrorLaunchFailure);
+        } else if (out_err) {
+            *out_err = gcnsim::hipSuccess;
+        }
         return true;
     }
     return false;
@@ -233,7 +249,7 @@ gcnsim::hipError_t hipMalloc(void** devPtr, size_t size) {
         if (real_func) return real_func(devPtr, size);
         return gcnsim::hipErrorLaunchFailure;
     }
-    if (!devPtr) return gcnsim::hipErrorInvalidValue;
+    if (!devPtr) return record_hip_error(gcnsim::hipErrorInvalidValue);
     if (size == 0) {
         *devPtr = nullptr;
         return gcnsim::hipSuccess;
@@ -888,7 +904,7 @@ gcnsim::hipError_t hipMemset(void* devPtr, int value, size_t count) {
         return gcnsim::hipErrorLaunchFailure;
     }
     if (count > 0) {
-        if (!devPtr) return gcnsim::hipErrorInvalidValue;
+        if (!devPtr) return record_hip_error(gcnsim::hipErrorInvalidValue);
         std::memset(devPtr, value, count);
     }
     return gcnsim::hipSuccess;
@@ -919,7 +935,7 @@ gcnsim::hipError_t hipMemsetD16(void* devPtr, unsigned short value, size_t count
         if (real_func) return real_func(devPtr, value, count);
         return gcnsim::hipErrorLaunchFailure;
     }
-    if (!devPtr) return gcnsim::hipErrorInvalidValue;
+    if (!devPtr) return record_hip_error(gcnsim::hipErrorInvalidValue);
     unsigned short* p = reinterpret_cast<unsigned short*>(devPtr);
     for (size_t i = 0; i < count; i++) p[i] = value;
     return gcnsim::hipSuccess;
@@ -931,7 +947,7 @@ gcnsim::hipError_t hipMemsetD32(void* devPtr, int value, size_t count) {
         if (real_func) return real_func(devPtr, value, count);
         return gcnsim::hipErrorLaunchFailure;
     }
-    if (!devPtr) return gcnsim::hipErrorInvalidValue;
+    if (!devPtr) return record_hip_error(gcnsim::hipErrorInvalidValue);
     int* p = reinterpret_cast<int*>(devPtr);
     for (size_t i = 0; i < count; i++) p[i] = value;
     return gcnsim::hipSuccess;
@@ -1140,7 +1156,9 @@ gcnsim::hipError_t hipGetLastError(void) {
         if (real_func) return real_func();
         return gcnsim::hipErrorLaunchFailure;
     }
-    return gcnsim::hipSuccess;
+    gcnsim::hipError_t err = g_last_error;
+    g_last_error = gcnsim::hipSuccess;
+    return err;
 }
 
 // Runtime API Launch Interceptor
@@ -1173,13 +1191,13 @@ gcnsim::hipError_t hipLaunchKernel(
         if (gcnsim::is_hijack_verbose()) {
             std::cerr << "[gcnsim_hip] hipLaunchKernel called with unregistered function_address!" << std::endl;
         }
-        return gcnsim::hipErrorInvalidDeviceFunction;
+        return record_hip_error(gcnsim::hipErrorInvalidDeviceFunction);
     }
 
     const gcnsim::KernelInfo* ki = gcnsim::HijackManager::Get().ResolveKernelInfo(*reg);
     if (!ki) {
         std::cerr << "[gcnsim_hip] ResolveKernelInfo failed for kernel: " << k_name << std::endl;
-        return gcnsim::hipErrorInvalidDeviceFunction;
+        return record_hip_error(gcnsim::hipErrorInvalidDeviceFunction);
     }
     if (gcnsim::is_hijack_verbose()) {
         std::cout << "[gcnsim_hip] ResolveKernelInfo succeeded for kernel: " << k_name << "!" << std::endl;
@@ -1266,8 +1284,11 @@ gcnsim::hipError_t hipLaunchKernel(
         }
     }
 
-    if (attach_debugger_if_needed(ki, cfg)) {
-        return gcnsim::hipSuccess;
+    {
+        gcnsim::hipError_t dbg_err = gcnsim::hipSuccess;
+        if (attach_debugger_if_needed(ki, cfg, &dbg_err)) {
+            return dbg_err;
+        }
     }
 
     cfg.enable_cycle_counting = true;
@@ -1278,7 +1299,7 @@ gcnsim::hipError_t hipLaunchKernel(
     bool ok = gcnsim::launch_kernel(*ki, cfg, err, &kernel_cycles, &stats);
     if (!ok) {
         std::cerr << "[gcnsim_hip] launch_kernel failed: " << err << std::endl;
-        return gcnsim::hipErrorLaunchFailure;
+        return record_hip_error(gcnsim::hipErrorLaunchFailure);
     }
     record_kernel_completion(ki, kernel_cycles, stats);
     return gcnsim::hipSuccess;
@@ -1333,7 +1354,7 @@ gcnsim::hipError_t hipExtModuleLaunchKernel(
     // Let's make it robust: try to cast directly to const gcnsim::KernelInfo* first.
     const gcnsim::KernelInfo* ki = reinterpret_cast<const gcnsim::KernelInfo*>(f);
     if (!ki || ki->name.empty()) {
-        return gcnsim::hipErrorInvalidDeviceFunction;
+        return record_hip_error(gcnsim::hipErrorInvalidDeviceFunction);
     }
 
     // Build gcnsim launch configuration (globalWorkSize is already total threads)
@@ -1345,7 +1366,7 @@ gcnsim::hipError_t hipExtModuleLaunchKernel(
     cfg.block_x = localWorkSizeX;
     cfg.block_y = localWorkSizeY;
     if (localWorkSizeX == 0 || localWorkSizeY == 0 || localWorkSizeZ == 0) {
-        return gcnsim::hipErrorInvalidValue;
+        return record_hip_error(gcnsim::hipErrorInvalidValue);
     }
 
     cfg.block_z = localWorkSizeZ;
@@ -1440,9 +1461,14 @@ gcnsim::hipError_t hipExtModuleLaunchKernel(
         if (cfg.kernarg) {
             fprintf(stderr, "[KERNARG DUMP] size=%zu\n", cfg.kernarg_size);
             const uint32_t* ka32 = reinterpret_cast<const uint32_t*>(cfg.kernarg);
-            for (size_t i = 0; i < cfg.kernarg_size / 4; i += 4) {
-                fprintf(stderr, "  ka[%02zu..%02zu]: 0x%08x 0x%08x 0x%08x 0x%08x\n",
-                        i, i+3, ka32[i], ka32[i+1], ka32[i+2], ka32[i+3]);
+            size_t n_dwords = cfg.kernarg_size / 4;
+            for (size_t i = 0; i < n_dwords; i += 4) {
+                size_t end = std::min(i + 4, n_dwords);
+                fprintf(stderr, "  ka[%02zu..%02zu]:", i, end - 1);
+                for (size_t k = i; k < end; ++k) {
+                    fprintf(stderr, " 0x%08x", ka32[k]);
+                }
+                fprintf(stderr, "\n");
             }
         }
     }
@@ -1458,11 +1484,14 @@ gcnsim::hipError_t hipExtModuleLaunchKernel(
         hipEventRecord(startEvent, hStream);
     }
 
-    if (attach_debugger_if_needed(ki, cfg)) {
-        if (stopEvent) {
-            hipEventRecord(stopEvent, hStream);
+    {
+        gcnsim::hipError_t dbg_err = gcnsim::hipSuccess;
+        if (attach_debugger_if_needed(ki, cfg, &dbg_err)) {
+            if (stopEvent) {
+                hipEventRecord(stopEvent, hStream);
+            }
+            return dbg_err;
         }
-        return gcnsim::hipSuccess;
     }
 
     cfg.enable_cycle_counting = true;
@@ -1473,7 +1502,7 @@ gcnsim::hipError_t hipExtModuleLaunchKernel(
     bool ok = gcnsim::launch_kernel(*ki, cfg, err, &kernel_cycles, &stats);
     if (!ok) {
         std::cerr << "[gcnsim_hip] launch_kernel failed: " << err << std::endl;
-        return gcnsim::hipErrorLaunchFailure;
+        return record_hip_error(gcnsim::hipErrorLaunchFailure);
     }
     record_kernel_completion(ki, kernel_cycles, stats);
 
@@ -1493,7 +1522,7 @@ gcnsim::hipError_t hipModuleLoad(gcnsim::hipModule_t* module, const char* fname)
         if (real_func) return real_func(module, fname);
         return gcnsim::hipErrorLaunchFailure;
     }
-    if (!module || !fname) return gcnsim::hipErrorInvalidValue;
+    if (!module || !fname) return record_hip_error(gcnsim::hipErrorInvalidValue);
 
     std::string err;
     std::string path_to_load = fname;
@@ -1560,7 +1589,7 @@ gcnsim::hipError_t hipModuleLoad(gcnsim::hipModule_t* module, const char* fname)
 
     if (!mod) {
         std::cerr << "[gcnsim_hip] hipModuleLoad failed to load " << fname << ": " << err << std::endl;
-        return gcnsim::hipErrorNotFound;
+        return record_hip_error(gcnsim::hipErrorNotFound);
     }
 
     auto* heap_mod = new gcnsim::HsacoModule(std::move(*mod));
@@ -1795,7 +1824,7 @@ gcnsim::hipError_t hipPeekAtLastError(void) {
         static auto real_func = get_real_symbol<gcnsim::hipError_t(*)(void)>("hipPeekAtLastError");
         if (real_func) return real_func();
     }
-    return gcnsim::hipSuccess;
+    return g_last_error;
 }
 
 gcnsim::hipError_t hipMemGetInfo(size_t* free, size_t* total) {

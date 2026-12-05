@@ -6,9 +6,13 @@
 #include "gcnsim/cache_model.h"
 #include "gcnsim/elf_loader.h"
 #include "gcnsim/hip_hijack.h"
+#include "gcnsim/memory_model.h"
+#include "gcnsim/sim_error.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -681,4 +685,107 @@ TEST(RegressionFixesTest, MiniGptInstructionAndSdwaFixes) {
     ws->sgpr[2]    = 0x000000FFu;
     execute_instruction(*ws, sdwa);
     EXPECT_EQ(ws->vgpr[3][0], 0x000000ABu);
+}
+
+TEST(P0ErrorHandling, FailFastOnUnimplementedOpcodeAndAllowEscapeHatch) {
+    const char* prev = std::getenv("GCN_SIM_ALLOW_UNIMPLEMENTED");
+    std::string saved = prev ? prev : "";
+    unsetenv("GCN_SIM_ALLOW_UNIMPLEMENTED");
+
+    // 0xFFFFFFFF -> UNKNOWN opcode
+    uint8_t code[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x81, 0xBF};
+    KernelDescriptor kd{};
+    KernelInfo ki{};
+    ki.name = "unknown_op_test";
+    ki.descriptor = &kd;
+    ki.code_ptr = code;
+    ki.code_size = sizeof(code);
+    ki.wavefront_size = 64;
+
+    LaunchConfig cfg{};
+    cfg.grid_x = 64; cfg.grid_y = 1; cfg.grid_z = 1;
+    cfg.block_x = 64; cfg.block_y = 1; cfg.block_z = 1;
+
+    std::string err;
+    EXPECT_FALSE(launch_kernel(ki, cfg, err));
+    EXPECT_NE(err.find("[UNIMPLEMENTED OPCODE]"), std::string::npos);
+    EXPECT_NE(err.find("pc=0x0"), std::string::npos);
+
+    // Direct execute_instruction throws UnsupportedInstructionException
+    auto ws = std::make_unique<WavefrontState>();
+    ws->reset_zero();
+    ws->last_pc = 0x10;
+    Instruction unk{};
+    unk.opcode = Opcode::UNKNOWN;
+    unk.encoding[0] = 0xDEADBEEFu;
+    EXPECT_THROW(execute_instruction(*ws, unk), UnsupportedInstructionException);
+
+    // Escape hatch GCN_SIM_ALLOW_UNIMPLEMENTED=1 allows execution to proceed
+    setenv("GCN_SIM_ALLOW_UNIMPLEMENTED", "1", 1);
+    std::string err2;
+    EXPECT_TRUE(launch_kernel(ki, cfg, err2)) << err2;
+
+    if (prev) setenv("GCN_SIM_ALLOW_UNIMPLEMENTED", saved.c_str(), 1);
+    else unsetenv("GCN_SIM_ALLOW_UNIMPLEMENTED");
+}
+
+TEST(P0ErrorHandling, FailFastOnInvalidPcAndTruncatedInstruction) {
+    // s_nop 0 without s_endpgm -> falls off end of code buffer
+    uint8_t no_endpgm[4] = {0x00, 0x00, 0x80, 0xBF};
+    KernelDescriptor kd{};
+    KernelInfo ki{};
+    ki.name = "no_endpgm";
+    ki.descriptor = &kd;
+    ki.code_ptr = no_endpgm;
+    ki.code_size = sizeof(no_endpgm);
+    ki.wavefront_size = 64;
+
+    LaunchConfig cfg{};
+    cfg.grid_x = 64; cfg.grid_y = 1; cfg.grid_z = 1;
+    cfg.block_x = 64; cfg.block_y = 1; cfg.block_z = 1;
+
+    std::string err;
+    EXPECT_FALSE(launch_kernel(ki, cfg, err));
+    EXPECT_NE(err.find("Invalid PC"), std::string::npos);
+
+    // Truncated 8-byte VOP3 instruction (only 4 bytes present)
+    uint8_t trunc_vop3[4] = {0x00, 0x00, 0x01, 0xD3};
+    ki.code_ptr = trunc_vop3;
+    ki.code_size = sizeof(trunc_vop3);
+    std::string err_trunc;
+    EXPECT_FALSE(launch_kernel(ki, cfg, err_trunc));
+    EXPECT_NE(err_trunc.find("Truncated instruction"), std::string::npos);
+}
+
+TEST(P0ErrorHandling, StatsTotalCyclesPopulatedWithoutOutPtr) {
+    uint8_t code[8] = {0x00, 0x00, 0x80, 0xBF, 0x00, 0x00, 0x81, 0xBF}; // s_nop 0; s_endpgm
+    KernelDescriptor kd{};
+    KernelInfo ki{};
+    ki.name = "stats_only";
+    ki.descriptor = &kd;
+    ki.code_ptr = code;
+    ki.code_size = sizeof(code);
+    ki.wavefront_size = 64;
+
+    LaunchConfig cfg{};
+    cfg.grid_x = 64; cfg.grid_y = 1; cfg.grid_z = 1;
+    cfg.block_x = 64; cfg.block_y = 1; cfg.block_z = 1;
+    cfg.enable_cycle_counting = true;
+
+    std::string err;
+    KernelStats stats{};
+    ASSERT_TRUE(launch_kernel(ki, cfg, err, nullptr, &stats)) << err;
+    EXPECT_GT(stats.total_cycles, 0u);
+}
+
+TEST(P0ErrorHandling, MemoryManagerCheckAccessNoOverflow) {
+    auto& mm = MemoryManager::Get();
+    bool prev_strict = mm.IsStrictMode();
+    mm.SetStrictMode(true);
+    mm.RegisterRegion(0x100000ULL, 4096, "overflow_test");
+    EXPECT_TRUE(mm.CheckAccess(0x100000ULL, 4));
+    EXPECT_THROW(mm.CheckAccess(std::numeric_limits<uint64_t>::max() - 2ULL, 8),
+                 MemoryFaultException);
+    mm.UnregisterRegion(0x100000ULL);
+    mm.SetStrictMode(prev_strict);
 }

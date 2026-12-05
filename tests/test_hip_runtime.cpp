@@ -315,3 +315,17 @@ TEST_F(HipRuntimeTest, MemcpyPeerAnd2D) {
     EXPECT_EQ(hipFree(dev0), gcnsim::hipSuccess);
     EXPECT_EQ(hipFree(dev1), gcnsim::hipSuccess);
 }
+
+TEST_F(HipRuntimeTest, HipLastErrorTracking) {
+    // Clear any prior error
+    (void)hipGetLastError();
+    EXPECT_EQ(hipPeekAtLastError(), gcnsim::hipSuccess);
+
+    // Trigger an error via invalid hipModuleLoad
+    gcnsim::hipModule_t mod = nullptr;
+    EXPECT_EQ(hipModuleLoad(&mod, nullptr), gcnsim::hipErrorInvalidValue);
+    EXPECT_EQ(hipPeekAtLastError(), gcnsim::hipErrorInvalidValue);
+    EXPECT_EQ(hipGetLastError(), gcnsim::hipErrorInvalidValue);
+    EXPECT_EQ(hipPeekAtLastError(), gcnsim::hipSuccess);
+    EXPECT_EQ(hipGetLastError(), gcnsim::hipSuccess);
+}

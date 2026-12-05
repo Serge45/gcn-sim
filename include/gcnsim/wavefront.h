@@ -35,6 +35,7 @@ struct WavefrontState {
     uint32_t m0;
 
     uint64_t pc;                            // byte offset into kernel_code_ptr
+    uint64_t last_pc = 0;                   // PC of the currently executing instruction
     const uint8_t* kernarg_ptr;
     const uint8_t* kernel_code_ptr;
     size_t   kernel_code_size;
@@ -106,7 +107,7 @@ struct WavefrontState {
         std::memset(vgpr, 0, sizeof(vgpr));
         std::memset(agpr, 0, sizeof(agpr));
         exec = 0; vcc = 0; scc = 0; m0 = 0;
-        pc = 0; kernarg_ptr = nullptr; kernel_code_ptr = nullptr; kernel_code_size = 0;
+        pc = 0; last_pc = 0; kernarg_ptr = nullptr; kernel_code_ptr = nullptr; kernel_code_size = 0;
         std::memset(workgroup_id, 0, sizeof(workgroup_id));
         std::memset(workitem_id, 0, sizeof(workitem_id));
         lds_ptr = nullptr; lds_size = 0;

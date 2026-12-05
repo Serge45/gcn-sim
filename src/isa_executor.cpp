@@ -1,12 +1,16 @@
 #include "gcnsim/wavefront.h"
 #include "gcnsim/isa_decoder.h"
 #include "gcnsim/memory_model.h"
+#include "gcnsim/sim_error.h"
 #include <cstring>
 #include <cmath>
 #include <stdexcept>
 #include <cstdio>
 #include <algorithm>
 #include <iostream>
+#include <iomanip>
+#include <mutex>
+#include <sstream>
 #include <sys/mman.h>
 #include "gcnsim/cache_model.h"
 #include <unordered_set>
@@ -1294,18 +1298,38 @@ static void cdna3_mark_dst_ready(WavefrontState& wave, const Operand& dst,
 // Returns ENDED, BARRIER_HIT, or RUNNING (instruction executed, ready for more).
 WaveStatus step_wavefront(WavefrontState& wave) {
     static constexpr uint64_t MAX_INSNS = 100000000ULL;
-    if (wave.pc >= wave.kernel_code_size)
-        return WaveStatus::ENDED;
-    if (wave.insn_count >= MAX_INSNS)
-        return WaveStatus::ENDED;
+    if (!wave.kernel_code_ptr || wave.pc >= wave.kernel_code_size ||
+        (wave.kernel_code_size - wave.pc) < 4) {
+        std::ostringstream ss;
+        ss << "Invalid PC: 0x" << std::hex << wave.pc
+           << " (code_size=0x" << wave.kernel_code_size << ")";
+        throw InvalidPcException(wave.pc, wave.kernel_code_size, ss.str());
+    }
+    if (wave.insn_count >= MAX_INSNS) {
+        std::ostringstream ss;
+        ss << "Execution instruction limit (" << MAX_INSNS << ") exceeded at pc=0x"
+           << std::hex << wave.pc;
+        throw ExecutionLimitException(wave.pc, wave.insn_count, ss.str());
+    }
 
     if (wave.debug_hook) {
         wave.debug_hook(wave);
     }
 
-    const bool trace = (getenv("GCNSIM_TRACE_INSN") != nullptr);
+    static const bool trace = (std::getenv("GCNSIM_TRACE_INSN") != nullptr);
     uint64_t pre_pc = wave.pc;
-    Instruction inst = decode(wave.kernel_code_ptr + wave.pc, wave.is_gfx950, wave.is_gfx908, wave.is_gfx1201);
+    uint8_t inst_buf[16] = {};
+    size_t avail = std::min<size_t>(sizeof(inst_buf), wave.kernel_code_size - pre_pc);
+    std::memcpy(inst_buf, wave.kernel_code_ptr + pre_pc, avail);
+    Instruction inst = decode(inst_buf, wave.is_gfx950, wave.is_gfx908, wave.is_gfx1201);
+    if (pre_pc + inst.size_bytes > wave.kernel_code_size) {
+        std::ostringstream ss;
+        ss << "Truncated instruction at pc=0x" << std::hex << pre_pc
+           << " (needs " << std::dec << (int)inst.size_bytes
+           << " bytes, available " << (wave.kernel_code_size - pre_pc) << ")";
+        throw InvalidPcException(pre_pc, wave.kernel_code_size, ss.str());
+    }
+    wave.last_pc = pre_pc;
     wave.pc += inst.size_bytes;
     if (trace) {
         fprintf(stderr, "PC=%#llx enc=%08X exec=%#llx op=%s\n",
@@ -9355,10 +9379,26 @@ void execute_instruction(WavefrontState& wave, const Instruction& inst) {
     }
 
     default: {
-        static std::unordered_set<int> warned_ops;
-        if (warned_ops.insert((int)inst.opcode).second) {
-            fprintf(stderr, "[UNIMPLEMENTED OPCODE] %s (id %d) enc=[%08X %08X] pc=%#lx\n",
-                    opcode_name(inst.opcode), (int)inst.opcode, inst.encoding[0], inst.encoding[1], (unsigned long)wave.pc);
+        std::ostringstream ss;
+        ss << "[UNIMPLEMENTED OPCODE] " << opcode_name(inst.opcode)
+           << " (id " << (int)inst.opcode << ") enc=["
+           << std::hex << std::uppercase << std::setw(8) << std::setfill('0') << inst.encoding[0]
+           << " " << std::setw(8) << std::setfill('0') << inst.encoding[1]
+           << "] pc=0x" << std::nouppercase << wave.last_pc
+           << std::dec << " wg=(" << wave.workgroup_id[0] << ","
+           << wave.workgroup_id[1] << "," << wave.workgroup_id[2]
+           << ") wave=" << wave.trace_wave_id;
+        if (!allow_unimplemented_opcodes()) {
+            throw UnsupportedInstructionException(
+                wave.last_pc, inst.encoding[0], inst.encoding[1], (int)inst.opcode, ss.str());
+        }
+        static std::mutex warn_mu;
+        static std::unordered_set<uint64_t> warned_ops;
+        uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(inst.opcode)) << 32) |
+                       static_cast<uint64_t>(inst.encoding[0]);
+        std::lock_guard<std::mutex> lk(warn_mu);
+        if (warned_ops.insert(key).second) {
+            std::cerr << ss.str() << "\n";
         }
         break;
     }

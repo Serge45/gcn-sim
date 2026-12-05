@@ -9,6 +9,7 @@
 #include <cstdio>
 #include "gcnsim/cache_model.h"
 #include "gcnsim/memory_model.h"
+#include "gcnsim/sim_error.h"
 
 namespace gcnsim {
 
@@ -537,7 +538,8 @@ bool launch_kernel(const KernelInfo& kernel, const LaunchConfig& cfg, std::strin
                 } else if (next_global_ready != UINT64_MAX && next_global_ready > sim_clock) {
                     sim_clock = next_global_ready;
                 } else {
-                    sim_clock = window_end;
+                    throw SchedulerDeadlockException(
+                        "CDNA3 scheduler deadlock: no runnable waves and no barrier release");
                 }
             }
         } else if (total_wgs > 1) {
@@ -925,7 +927,7 @@ bool launch_kernel(const KernelInfo& kernel, const LaunchConfig& cfg, std::strin
         *total_cycles = max_cu_wall;
     }
     if (stats) {
-        stats->total_cycles = (total_cycles && cfg.enable_cycle_counting) ? *total_cycles : 0;
+        stats->total_cycles = cfg.enable_cycle_counting ? max_cu_wall : 0;
         stats->total_mfma_cycles = accum_mfma_cycles;
         stats->total_valu_cycles = accum_valu_cycles;
         stats->total_wave_cycles = accum_wave_cycles;
