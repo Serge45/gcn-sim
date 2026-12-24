@@ -1,6 +1,6 @@
 #include "gcnsim/gcnsim.h"
 #include "gcnsim/elf_loader.h"
-#include "gcnsim/execution_engine.h"
+#include "kernarg.h"
 #include <cstring>
 #include <vector>
 #include <algorithm>
@@ -31,6 +31,38 @@ std::optional<SimFunction> module_get_function(SimModule& mod,
     return std::nullopt;
 }
 
+bool pack_kernel_params(const KernelInfo& kernel, void* const* params,
+                        std::vector<uint8_t>& buffer, std::string& error_msg) {
+    size_t size = kernel.descriptor ? kernel.descriptor->kernarg_size : 0;
+    if (kernel.args.empty() && params && size != 0) {
+        error_msg = "Kernel argument metadata is unavailable. Supply a packed kernarg buffer.";
+        return false;
+    }
+    if (size == 0) {
+        for (const auto& arg : kernel.args) {
+            size = std::max(size, static_cast<size_t>(arg.offset) + arg.size);
+        }
+    }
+    buffer.assign(size, 0);
+    size_t param_index = 0;
+    for (const auto& arg : kernel.args) {
+        if (arg.offset > size || arg.size > size - arg.offset) {
+            error_msg = "Kernel argument is outside the kernarg segment: " + arg.name;
+            return false;
+        }
+        if (arg.value_kind.starts_with("hidden_")) continue;
+        if (!params || !params[param_index]) {
+            error_msg = "Missing kernel argument: " + arg.name;
+            return false;
+        }
+        if (arg.size != 0) {
+            std::memcpy(buffer.data() + arg.offset, params[param_index], arg.size);
+        }
+        ++param_index;
+    }
+    return true;
+}
+
 bool launch_kernel(SimFunction& fn,
                    uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
                    uint32_t block_x, uint32_t block_y, uint32_t block_z,
@@ -46,42 +78,8 @@ bool launch_kernel(SimFunction& fn,
         return false;
     }
 
-    const KernelInfo& ki = *fn.kernel;
-    uint32_t kernarg_size = ki.descriptor ? ki.descriptor->kernarg_size : 0;
-
-    // Build kernarg buffer from kernel_params
-    // Use arg info from metadata if available; otherwise use natural alignment packing
     std::vector<uint8_t> kernarg_buf;
-
-    if (!ki.args.empty() && kernel_params) {
-        // Use metadata offsets and sizes
-        uint32_t total_size = kernarg_size;
-        if (total_size == 0) {
-            // Compute from args
-            for (const auto& arg : ki.args) {
-                uint32_t end = arg.offset + arg.size;
-                if (end > total_size) total_size = end;
-            }
-        }
-        kernarg_buf.resize(total_size, 0);
-        for (size_t i = 0; i < ki.args.size(); i++) {
-            const auto& arg = ki.args[i];
-            if (kernel_params[i] && arg.offset + arg.size <= total_size) {
-                memcpy(kernarg_buf.data() + arg.offset, kernel_params[i], arg.size);
-            }
-        }
-    } else if (kernel_params && kernarg_size > 0) {
-        // Fallback: pack args with 8-byte alignment for pointers, natural for others
-        // We can't know sizes without metadata, so just copy the raw bytes
-        // This requires kernarg_size to be correct in the descriptor
-        kernarg_buf.resize(kernarg_size, 0);
-        // Without metadata we can't properly pack — just zero-fill
-        // This is a limitation when metadata is not available
-    } else if (kernel_params) {
-        // No size info — allocate a reasonable default buffer
-        // and try to pack assuming all args are 8-byte (pointer-sized)
-        kernarg_buf.resize(256, 0);
-    }
+    if (!pack_kernel_params(*fn.kernel, kernel_params, kernarg_buf, err)) return false;
 
     LaunchConfig cfg;
     cfg.grid_x  = grid_x;

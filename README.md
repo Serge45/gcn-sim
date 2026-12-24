@@ -409,7 +409,7 @@ bool launch_kernel(SimFunction& fn,
                    void** kernel_params, std::string& err);
 ```
 
-Parameter marshalling: `launch_kernel` iterates the kernel's metadata arg list, skipping hidden args, and copies each user-supplied `void*` param into the kernarg buffer at its metadata-specified offset. Falls back to natural alignment packing if metadata is unavailable.
+Pass one pointer per explicit argument in metadata order. The simulator packs these values at the metadata offsets and fills the implicit dispatch arguments it supports. For a code object without argument metadata, pass a packed buffer through `LaunchConfig::kernarg` and `LaunchConfig::kernarg_size`. Grid dimensions count work-items. Kernels marked with `.uniform_work_group_size` require each grid dimension to be a multiple of the corresponding workgroup dimension.
 
 ---
 

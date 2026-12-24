@@ -1,4 +1,5 @@
 #include "hijack_internal.h"
+#include "../kernarg.h"
 #include "gcnsim/debugger_core.h"
 #include <algorithm>
 #include <cstdio>
@@ -73,61 +74,6 @@ bool attach_debugger_if_needed(const gcnsim::KernelInfo* ki, const gcnsim::Launc
         return true;
     }
     return false;
-}
-
-std::vector<uint8_t> pack_kernargs(
-    const KernelInfo& ki,
-    void** params,
-    uint32_t block_count_x,
-    uint32_t block_count_y,
-    uint32_t block_count_z,
-    uint32_t group_size_x,
-    uint32_t group_size_y,
-    uint32_t group_size_z) {
-    uint32_t kernarg_size = ki.descriptor ? ki.descriptor->kernarg_size : 0;
-    if (kernarg_size == 0) {
-        for (const auto& arg : ki.args) {
-            if (arg.offset + arg.size > kernarg_size) {
-                kernarg_size = arg.offset + arg.size;
-            }
-        }
-        if (kernarg_size == 0) kernarg_size = 256;
-    }
-    std::vector<uint8_t> buffer(kernarg_size, 0);
-    size_t param_idx = 0;
-    for (const auto& arg : ki.args) {
-        if (arg.offset > buffer.size() || arg.size > buffer.size() - arg.offset) {
-            if (arg.value_kind.rfind("hidden_", 0) != 0) param_idx++;
-            continue;
-        }
-        if (arg.value_kind.rfind("hidden_", 0) == 0) {
-            if (arg.value_kind == "hidden_block_count_x") {
-                uint32_t val = block_count_x;
-                std::memcpy(buffer.data() + arg.offset, &val, std::min<size_t>(arg.size, sizeof(val)));
-            } else if (arg.value_kind == "hidden_block_count_y") {
-                uint32_t val = block_count_y;
-                std::memcpy(buffer.data() + arg.offset, &val, std::min<size_t>(arg.size, sizeof(val)));
-            } else if (arg.value_kind == "hidden_block_count_z") {
-                uint32_t val = block_count_z;
-                std::memcpy(buffer.data() + arg.offset, &val, std::min<size_t>(arg.size, sizeof(val)));
-            } else if (arg.value_kind == "hidden_group_size_x") {
-                uint16_t val = static_cast<uint16_t>(group_size_x);
-                std::memcpy(buffer.data() + arg.offset, &val, std::min<size_t>(arg.size, sizeof(val)));
-            } else if (arg.value_kind == "hidden_group_size_y") {
-                uint16_t val = static_cast<uint16_t>(group_size_y);
-                std::memcpy(buffer.data() + arg.offset, &val, std::min<size_t>(arg.size, sizeof(val)));
-            } else if (arg.value_kind == "hidden_group_size_z") {
-                uint16_t val = static_cast<uint16_t>(group_size_z);
-                std::memcpy(buffer.data() + arg.offset, &val, std::min<size_t>(arg.size, sizeof(val)));
-            }
-            continue;
-        }
-        if (params && params[param_idx]) {
-            std::memcpy(buffer.data() + arg.offset, params[param_idx], arg.size);
-        }
-        param_idx++;
-    }
-    return buffer;
 }
 
 } // namespace gcnsim::hijack_detail
@@ -312,11 +258,12 @@ gcnsim::hipError_t hipLaunchKernel(
         }
     }
 
-    // Pack arguments using metadata offsets and sizes
-    std::vector<uint8_t> kernarg_buffer = pack_kernargs(
-        *ki, args,
-        numBlocks.x, numBlocks.y, numBlocks.z,
-        dimBlocks.x, dimBlocks.y, dimBlocks.z);
+    std::vector<uint8_t> kernarg_buffer;
+    std::string err;
+    if (!gcnsim::pack_kernel_params(*ki, args, kernarg_buffer, err)) {
+        std::cerr << "[gcnsim_hip] " << err << std::endl;
+        return record_hip_error(gcnsim::hipErrorInvalidValue);
+    }
 
     if (gcnsim::is_hijack_verbose()) {
         std::cout << "[gcnsim_hip] kernarg_size=" << kernarg_buffer.size() << " grid=(" << numBlocks.x << "," << numBlocks.y << "," << numBlocks.z << ") block=(" << dimBlocks.x << "," << dimBlocks.y << "," << dimBlocks.z << ") bytes=";
@@ -356,7 +303,6 @@ gcnsim::hipError_t hipLaunchKernel(
     cfg.trace_path = std::getenv("GCNSIM_TRACE");
     uint64_t kernel_cycles = 0;
     gcnsim::KernelStats stats;
-    std::string err;
     bool ok = gcnsim::launch_kernel(*ki, cfg, err, &kernel_cycles, &stats);
     if (!ok) {
         std::cerr << "[gcnsim_hip] launch_kernel failed: " << err << std::endl;
@@ -434,17 +380,15 @@ gcnsim::hipError_t hipExtModuleLaunchKernel(
 
     std::vector<uint8_t> unpacked_buffer;
 
-    if (kernelParams) {
-        // Mode A: unpack using metadata offsets/sizes
-        unpacked_buffer = pack_kernargs(
-            *ki, kernelParams,
-            globalWorkSizeX / localWorkSizeX,
-            globalWorkSizeY / localWorkSizeY,
-            globalWorkSizeZ / localWorkSizeZ,
-            localWorkSizeX, localWorkSizeY, localWorkSizeZ);
+    if (kernelParams || !extra) {
+        std::string err;
+        if (!gcnsim::pack_kernel_params(*ki, kernelParams, unpacked_buffer, err)) {
+            std::cerr << "[gcnsim_hip] " << err << std::endl;
+            return record_hip_error(gcnsim::hipErrorInvalidValue);
+        }
         cfg.kernarg = unpacked_buffer.data();
         cfg.kernarg_size = unpacked_buffer.size();
-    } else if (extra) {
+    } else {
         // Mode B: parse extra arguments list
         void* packed_buffer = nullptr;
         size_t packed_size = 0;
@@ -469,9 +413,6 @@ gcnsim::hipError_t hipExtModuleLaunchKernel(
         }
         cfg.kernarg = packed_buffer;
         cfg.kernarg_size = packed_size;
-    } else {
-        cfg.kernarg = nullptr;
-        cfg.kernarg_size = 0;
     }
 
     if (gcnsim::is_hijack_verbose()) {

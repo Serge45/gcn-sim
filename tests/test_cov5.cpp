@@ -51,7 +51,7 @@ TEST_F(Cov5Test, EndToEndExecution) {
     std::memcpy(kernargs.data() + 8, &a_val, 4);
 
     gcnsim::LaunchConfig cfg{};
-    cfg.grid_x = 1; cfg.grid_y = 1; cfg.grid_z = 1;
+    cfg.grid_x = 64; cfg.grid_y = 1; cfg.grid_z = 1;
     cfg.block_x = 64; cfg.block_y = 1; cfg.block_z = 1;
     cfg.kernarg = kernargs.data();
     cfg.kernarg_size = kernargs.size();
@@ -76,7 +76,7 @@ TEST_F(Cov5Test, MemoryFaultCaughtGracefully) {
     std::memcpy(kernargs.data() + 8, &a_val, 4);
 
     gcnsim::LaunchConfig cfg{};
-    cfg.grid_x = 1; cfg.grid_y = 1; cfg.grid_z = 1;
+    cfg.grid_x = 64; cfg.grid_y = 1; cfg.grid_z = 1;
     cfg.block_x = 64; cfg.block_y = 1; cfg.block_z = 1;
     cfg.kernarg = kernargs.data();
     cfg.kernarg_size = kernargs.size();
@@ -106,7 +106,7 @@ TEST_F(Cov5Test, StrictMemoryModeEnforcesBounds) {
     std::memcpy(kernargs.data() + 8, &a_val, 4);
 
     gcnsim::LaunchConfig cfg{};
-    cfg.grid_x = 1; cfg.grid_y = 1; cfg.grid_z = 1;
+    cfg.grid_x = 64; cfg.grid_y = 1; cfg.grid_z = 1;
     cfg.block_x = 64; cfg.block_y = 1; cfg.block_z = 1;
     cfg.kernarg = kernargs.data();
     cfg.kernarg_size = kernargs.size();

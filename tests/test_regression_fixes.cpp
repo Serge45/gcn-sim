@@ -9,6 +9,8 @@
 #include "gcnsim/memory_model.h"
 #include "gcnsim/sim_error.h"
 
+#include <array>
+#include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -806,4 +808,62 @@ TEST(P2Modularization, DecodeTargetArchOverloadMatchesBoolOverload) {
     EXPECT_EQ(gfx12_arch.opcode, gfx12_bool.opcode);
     EXPECT_EQ(gfx12_arch.format, gfx12_bool.format);
     EXPECT_EQ(gfx12_arch.size_bytes, gfx12_bool.size_bytes);
+}
+
+TEST(LaunchGeometry, TrailingWorkgroupsUseActualDimensions) {
+    const uint32_t endpgm = 0xbf810000;
+    KernelDescriptor descriptor{};
+    descriptor.kernarg_size = 12;
+    KernelInfo kernel{};
+    kernel.descriptor = &descriptor;
+    kernel.code_ptr = reinterpret_cast<const uint8_t*>(&endpgm);
+    kernel.code_size = sizeof(endpgm);
+    kernel.args = {
+        {"full_groups_x", {}, 4, 0, "hidden_block_count_x"},
+        {"remainder_x", {}, 4, 4, "hidden_remainder_x"},
+        {"grid_dims", {}, 4, 8, "hidden_grid_dims"},
+    };
+
+    LaunchConfig cfg{};
+    cfg.grid_x = 65;
+    cfg.grid_y = cfg.grid_z = 1;
+    cfg.block_x = 64;
+    cfg.block_y = cfg.block_z = 1;
+    std::array<unsigned, 4> active{};
+    uint32_t expected_dims = 1;
+    cfg.debug_hook = [&](WavefrontState& wave) {
+        active[wave.trace_wg_flat_id] += std::popcount(wave.exec);
+        std::array<uint32_t, 3> hidden{};
+        std::memcpy(hidden.data(), wave.kernarg_ptr, sizeof(hidden));
+        EXPECT_EQ(hidden, (std::array<uint32_t, 3>{1, 1, expected_dims}));
+    };
+
+    std::string err;
+    ASSERT_TRUE(launch_kernel(kernel, cfg, err)) << err;
+    EXPECT_EQ(active, (std::array<unsigned, 4>{64, 1, 0, 0}));
+
+    cfg.grid_y = 3;
+    cfg.block_y = 2;
+    expected_dims = 2;
+    for (bool cdna3_timing : {false, true}) {
+        active.fill(0);
+        kernel.is_gfx942 = cfg.enable_cycle_counting = cdna3_timing;
+        ASSERT_TRUE(launch_kernel(kernel, cfg, err)) << err;
+        EXPECT_EQ(active, (std::array<unsigned, 4>{128, 2, 64, 1}));
+    }
+
+    cfg.grid_x = 1;
+    cfg.grid_y = cfg.block_y = 1;
+    cfg.block_x = 256;
+    cfg.debug_hook = [&](WavefrontState& wave) {
+        EXPECT_EQ(wave.waves_per_wg, 1u);
+        EXPECT_EQ(wave.exec, 1u);
+    };
+    cfg.enable_cycle_counting = true;
+    kernel.is_gfx942 = false;
+    ASSERT_TRUE(launch_kernel(kernel, cfg, err)) << err;
+
+    kernel.uniform_work_group_size = true;
+    EXPECT_FALSE(launch_kernel(kernel, cfg, err));
+    EXPECT_NE(err.find("uniform workgroup size"), std::string::npos);
 }

@@ -46,14 +46,5 @@ void record_kernel_completion(const KernelInfo* ki, uint64_t kernel_cycles, cons
 
 // Defined in src/hijack/hip_launch.cpp
 bool attach_debugger_if_needed(const KernelInfo* ki, const LaunchConfig& cfg, hipError_t* out_err = nullptr);
-std::vector<uint8_t> pack_kernargs(
-    const KernelInfo& ki,
-    void** params,
-    uint32_t block_count_x,
-    uint32_t block_count_y,
-    uint32_t block_count_z,
-    uint32_t group_size_x,
-    uint32_t group_size_y,
-    uint32_t group_size_z);
 
 } // namespace gcnsim::hijack_detail

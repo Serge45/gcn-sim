@@ -40,6 +40,7 @@ struct KernelInfo {
     bool                    is_gfx942 = false;    // true if GFX942/CDNA3
     bool                    is_gfx950 = false;    // true if GFX950/CDNA4
     bool                    is_gfx1201 = false;   // true if GFX1200/GFX1201/RDNA4
+    bool                    uniform_work_group_size = false;
 };
 
 struct HsacoModule {

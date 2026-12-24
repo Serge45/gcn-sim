@@ -144,6 +144,31 @@ TEST_F(VectorAddTest, CorrectResults) {
     }
 }
 
+TEST_F(VectorAddTest, PublicApiPacksExplicitArguments) {
+    std::string err;
+    auto mod = gcnsim::module_load(g_hsaco_path, err);
+    ASSERT_TRUE(mod) << err;
+    auto fn = gcnsim::module_get_function(*mod, "vector_add", err);
+    ASSERT_TRUE(fn) << err;
+
+    float* a = A.data();
+    float* b = B.data();
+    float* c = C.data();
+    int n = N;
+    void* params[] = {&a, &b, &c, &n};
+
+    ASSERT_TRUE(gcnsim::launch_kernel(*fn, N, 1, 1, 256, 1, 1, params, err)) << err;
+    for (int i = 0; i < N; ++i) {
+        EXPECT_FLOAT_EQ(C[i], A[i] + B[i]) << "element " << i;
+    }
+
+    auto kernel_without_metadata = *fn->kernel;
+    kernel_without_metadata.args.clear();
+    gcnsim::SimFunction no_metadata{&kernel_without_metadata, &*mod};
+    EXPECT_FALSE(gcnsim::launch_kernel(no_metadata, N, 1, 1, 256, 1, 1, params, err));
+    EXPECT_NE(err.find("packed kernarg buffer"), std::string::npos);
+}
+
 int main(int argc, char** argv) {
     for (int i = 1; i < argc; i++) {
         if (std::string(argv[i]) == "--hsaco" && i + 1 < argc) {

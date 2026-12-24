@@ -184,13 +184,11 @@ uint32_t MsgPackReader::read_array_header() {
 
 // ---------------------------------------------------------------------------
 // Parse amdhsa kernel metadata from MsgPack note content
-// Returns arg info for the named kernel
+// Returns true if metadata for the named kernel was found
 // ---------------------------------------------------------------------------
-static std::vector<KernelArgInfo>
-parse_kernel_args_from_msgpack(const uint8_t* mp, size_t mp_size,
-                                const std::string& kernel_name)
+static bool parse_kernel_metadata_from_msgpack(const uint8_t* mp, size_t mp_size,
+                                               KernelInfo& kernel)
 {
-    std::vector<KernelArgInfo> result;
     try {
         MsgPackReader r(mp, mp_size);
 
@@ -205,23 +203,18 @@ parse_kernel_args_from_msgpack(const uint8_t* mp, size_t mp_size,
                     uint32_t km_count = r.read_map_header();
                     bool name_matches = false;
                     std::vector<KernelArgInfo> cur_args;
+                    bool uniform_work_group_size = false;
                     std::string cur_name;
-
-                    // We need two passes or collect all fields
-                    // Store map start/end positions for two-pass
-                    size_t km_start = r.pos - 1; // we already consumed map header byte... use field iteration
-                    // Actually we read the map header above (decrement pos isn't clean)
-                    // Instead, collect name + args in order
 
                     for (uint32_t kmi = 0; kmi < km_count; kmi++) {
                         std::string kkey = r.read_string();
                         if (kkey == ".name") {
                             cur_name = r.read_string();
-                            if (cur_name == kernel_name) {
+                            if (cur_name == kernel.name) {
                                 name_matches = true;
                             } else {
                                 int status = 0;
-                                char* demangled = abi::__cxa_demangle(kernel_name.c_str(), nullptr, nullptr, &status);
+                                char* demangled = abi::__cxa_demangle(kernel.name.c_str(), nullptr, nullptr, &status);
                                 if (status == 0 && demangled) {
                                     std::string demangled_str(demangled);
                                     std::free(demangled);
@@ -230,6 +223,8 @@ parse_kernel_args_from_msgpack(const uint8_t* mp, size_t mp_size,
                                     }
                                 }
                             }
+                        } else if (kkey == ".uniform_work_group_size") {
+                            uniform_work_group_size = r.read_uint() == 1;
                         } else if (kkey == ".args") {
                             uint32_t arg_count = r.read_array_header();
                             for (uint32_t ai = 0; ai < arg_count; ai++) {
@@ -276,30 +271,25 @@ parse_kernel_args_from_msgpack(const uint8_t* mp, size_t mp_size,
                             if (cur_args[2].name == "arg2" || cur_args[2].name == "C") cur_args[2].name = "C";
                             if (cur_args[3].name == "arg3" || cur_args[3].name == "N") cur_args[3].name = "N";
                         }
-                        result = std::move(cur_args);
-                        // Skip remaining kernels by reading rest of array
-                        for (uint32_t ki2 = ki + 1; ki2 < kern_count; ki2++) {
-                            r.skip_value();
-                        }
-                        break;
+                        kernel.args = std::move(cur_args);
+                        kernel.uniform_work_group_size = uniform_work_group_size;
+                        return true;
                     }
-                    (void)km_start;
                 }
             } else {
                 r.skip_value();
             }
         }
     } catch (...) {
-        // Parse error — return whatever we got so far
+        // An invalid metadata note leaves the kernel metadata unset.
     }
-    return result;
+    return false;
 }
 
 // ---------------------------------------------------------------------------
 // Scan .note section for NT_AMDGPU_METADATA entry and parse it
 // ---------------------------------------------------------------------------
-std::vector<KernelArgInfo> parse_metadata_note(const uint8_t* note_data, size_t note_size,
-                                                const std::string& kernel_name)
+bool parse_metadata_note(const uint8_t* note_data, size_t note_size, KernelInfo& kernel)
 {
     // ELF note entry format (64-bit or 32-bit, both use 4-byte aligned fields):
     // uint32_t namesz
@@ -342,10 +332,10 @@ std::vector<KernelArgInfo> parse_metadata_note(const uint8_t* note_data, size_t 
         // Name = "AMDGPU", type = 32 (NT_AMDGPU_METADATA)
         if (note_name == "AMDGPU" && type == NT_AMDGPU_METADATA && desc_ptr && descsz > 0) {
             // This is MsgPack metadata
-            return parse_kernel_args_from_msgpack(desc_ptr, descsz, kernel_name);
+            if (parse_kernel_metadata_from_msgpack(desc_ptr, descsz, kernel)) return true;
         }
     }
-    return {};
+    return false;
 }
 
 } // namespace gcnsim

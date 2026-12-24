@@ -66,10 +66,9 @@ uint32_t compute_cdna3_max_wgs_per_cu(const KernelInfo& kernel,
 
 std::vector<uint8_t> build_kernarg_buffer(const KernelInfo& kernel,
                                           const LaunchConfig& cfg,
-                                          uint32_t wg_count_x, uint32_t wg_count_y, uint32_t wg_count_z,
                                           uint32_t block_x, uint32_t block_y, uint32_t block_z,
                                           uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
-                                          size_t& out_kernarg_size) {
+                                          uint16_t grid_dims, size_t& out_kernarg_size) {
     size_t kernarg_size = kernel.descriptor ? kernel.descriptor->kernarg_size : cfg.kernarg_size;
     if (kernarg_size == 0) kernarg_size = cfg.kernarg_size;
     out_kernarg_size = kernarg_size;
@@ -81,19 +80,20 @@ std::vector<uint8_t> build_kernarg_buffer(const KernelInfo& kernel,
     }
 
     for (const auto& arg : kernel.args) {
-        if (arg.offset + arg.size > kernarg_size) continue;
+        if (arg.offset > kernarg_size || arg.size > kernarg_size - arg.offset) continue;
         uint8_t* dst = kernarg_buf.data() + arg.offset;
         uint32_t v = 0;
         bool matched = true;
-        if      (arg.value_kind == "hidden_block_count_x") v = wg_count_x;
-        else if (arg.value_kind == "hidden_block_count_y") v = wg_count_y;
-        else if (arg.value_kind == "hidden_block_count_z") v = wg_count_z;
+        if      (arg.value_kind == "hidden_block_count_x") v = grid_x / block_x;
+        else if (arg.value_kind == "hidden_block_count_y") v = grid_y / block_y;
+        else if (arg.value_kind == "hidden_block_count_z") v = grid_z / block_z;
         else if (arg.value_kind == "hidden_group_size_x")  v = block_x;
         else if (arg.value_kind == "hidden_group_size_y")  v = block_y;
         else if (arg.value_kind == "hidden_group_size_z")  v = block_z;
         else if (arg.value_kind == "hidden_remainder_x")   v = grid_x % block_x;
         else if (arg.value_kind == "hidden_remainder_y")   v = grid_y % block_y;
         else if (arg.value_kind == "hidden_remainder_z")   v = grid_z % block_z;
+        else if (arg.value_kind == "hidden_grid_dims")     v = grid_dims;
         else matched = false;
         if (matched) {
             std::memcpy(dst, &v, std::min<size_t>(arg.size, sizeof(v)));
@@ -105,10 +105,10 @@ std::vector<uint8_t> build_kernarg_buffer(const KernelInfo& kernel,
 void build_dispatch_packet(const KernelInfo& kernel,
                            uint32_t block_x, uint32_t block_y, uint32_t block_z,
                            uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
-                           const uint8_t* kernarg,
+                           const uint8_t* kernarg, uint16_t grid_dims,
                            uint8_t dispatch_pkt[64]) {
     uint16_t header = 0x0102;
-    uint16_t setup = 3;
+    uint16_t setup = grid_dims;
     uint16_t wg_x = static_cast<uint16_t>(block_x);
     uint16_t wg_y = static_cast<uint16_t>(block_y);
     uint16_t wg_z = static_cast<uint16_t>(block_z);
@@ -187,9 +187,10 @@ struct ExecutionContext {
     CacheModel*        cache;
     FILE*              trace_file;
     uint32_t           block_x, block_y, block_z;
-    uint32_t           wg_count_x, wg_count_y, wg_count_z;
+    uint32_t           grid_x, grid_y, grid_z;
+    uint32_t           wg_count_x, wg_count_y;
     uint32_t           wave_sz;
-    uint32_t           waves_per_wg;
+    uint32_t           nominal_waves_per_wg;
     uint32_t           lds_bytes;
     uint32_t           scratch_per_lane;
     uint32_t           scratch_per_wave;
@@ -224,28 +225,36 @@ void init_workgroup_waves(WorkgroupState& wg, const ExecutionContext& ctx,
     wg.lds_buf.assign(ctx.lds_bytes, 0);
     uint8_t* lds_ptr = ctx.lds_bytes > 0 ? wg.lds_buf.data() : nullptr;
 
-    wg.waves.resize(ctx.waves_per_wg);
-    wg.scratch_bufs.resize(ctx.waves_per_wg);
-    wg.ended.assign(ctx.waves_per_wg, false);
-    wg.at_barrier.assign(ctx.waves_per_wg, false);
+    const uint32_t local_x = std::min(ctx.block_x, ctx.grid_x - wg.wg_x * ctx.block_x);
+    const uint32_t local_y = std::min(ctx.block_y, ctx.grid_y - wg.wg_y * ctx.block_y);
+    const uint32_t local_z = std::min(ctx.block_z, ctx.grid_z - wg.wg_z * ctx.block_z);
+    const uint32_t threads = local_x * local_y * local_z;
+    const uint32_t wave_count = 1 + (threads - 1) / ctx.wave_sz;
+    wg.waves.resize(wave_count);
+    wg.scratch_bufs.resize(wave_count);
+    wg.ended.assign(wave_count, false);
+    wg.at_barrier.assign(wave_count, false);
 
-    for (uint32_t w = 0; w < ctx.waves_per_wg; w++) {
+    KernelDescriptor wave_descriptor = *ctx.kernel.descriptor;
+    if (ctx.wave_sz == 32) {
+        wave_descriptor.kernel_code_properties |= KCP_ENABLE_WAVEFRONT_SIZE32;
+    }
+
+    for (uint32_t w = 0; w < wave_count; w++) {
         wg.waves[w] = std::make_unique<WavefrontState>();
         auto& ws = *wg.waves[w];
-        init_wavefront(ws, *ctx.kernel.descriptor,
+        init_wavefront(ws, wave_descriptor,
                        ctx.kernarg,
                        ctx.kernel.code_ptr,
                        ctx.kernel.code_size,
                        wg.wg_x, wg.wg_y, wg.wg_z,
-                       w, ctx.waves_per_wg,
-                       ctx.block_x, ctx.block_y, ctx.block_z);
+                       w, wave_count, local_x, local_y, local_z);
         ws.lds_ptr = lds_ptr;
         ws.lds_size = ctx.lds_bytes;
         ws.is_gfx908 = ctx.kernel.is_gfx908;
         ws.is_gfx942 = ctx.kernel.is_gfx942;
         ws.is_gfx950 = ctx.kernel.is_gfx950;
         ws.is_gfx1201 = ctx.kernel.is_gfx1201;
-        ws.wave_size = ctx.wave_sz;
         ws.accum_offset = ctx.kernel.accum_offset;
 
         wg.scratch_bufs[w].resize(ctx.scratch_per_wave, 0);
@@ -261,7 +270,7 @@ void init_workgroup_waves(WorkgroupState& wg, const ExecutionContext& ctx,
         ws.smem_latency = ctx.cfg.smem_latency;
         ws.cache = ctx.cache;
         ws.cu_id = cu_id;
-        ws.waves_per_wg = ctx.waves_per_wg;
+        ws.waves_per_wg = wave_count;
         ws.trace_file = ctx.trace_file;
         ws.trace_wave_id = w;
         ws.trace_wg_flat_id = flat_idx;
@@ -272,13 +281,13 @@ void init_workgroup_waves(WorkgroupState& wg, const ExecutionContext& ctx,
 
 uint64_t sync_barrier_cycles(WorkgroupState& wg, const ExecutionContext& ctx) {
     uint64_t max_barrier_cc = 0;
-    for (uint32_t w = 0; w < ctx.waves_per_wg; w++) {
+    for (uint32_t w = 0; w < wg.waves.size(); w++) {
         if (!wg.ended[w]) {
             max_barrier_cc = std::max(max_barrier_cc, wg.waves[w]->cycle_count);
         }
     }
     if (ctx.cfg.enable_cycle_counting) {
-        for (uint32_t w = 0; w < ctx.waves_per_wg; w++) {
+        for (uint32_t w = 0; w < wg.waves.size(); w++) {
             if (wg.ended[w]) continue;
             if (max_barrier_cc > wg.waves[w]->cycle_count) {
                 uint64_t stall_dur = max_barrier_cc - wg.waves[w]->cycle_count;
@@ -314,7 +323,7 @@ void emit_wave_trace_meta(FILE* trace_file, uint32_t wg_flat, uint32_t wave_id,
 }
 
 void accumulate_wg_stats(const WorkgroupState& wg, ExecutionContext& ctx, bool uses_multi_wg_simd) {
-    for (uint32_t w = 0; w < ctx.waves_per_wg; w++) {
+    for (uint32_t w = 0; w < wg.waves.size(); w++) {
         uint64_t wave_dur = (wg.waves[w]->cycle_count >= wg.start_cycle)
             ? (wg.waves[w]->cycle_count - wg.start_cycle)
             : wg.waves[w]->cycle_count;
@@ -380,9 +389,10 @@ void run_cdna3_windowed_scheduler(ExecutionContext& ctx, uint32_t total_wgs, uin
             struct WaveSlot { size_t slot; uint32_t w; };
             std::vector<WaveSlot> simd_waves[NUM_SIMDS];
             for (size_t slot = 0; slot < cu.resident.size(); slot++) {
-                for (uint32_t w = 0; w < ctx.waves_per_wg; w++) {
-                    if (cu.resident[slot].ended[w] || cu.resident[slot].at_barrier[w]) continue;
-                    uint32_t s = static_cast<uint32_t>((slot * ctx.waves_per_wg + w) % NUM_SIMDS);
+                const auto& wg = cu.resident[slot];
+                for (uint32_t w = 0; w < wg.waves.size(); w++) {
+                    if (wg.ended[w] || wg.at_barrier[w]) continue;
+                    uint32_t s = static_cast<uint32_t>((slot * ctx.nominal_waves_per_wg + w) % NUM_SIMDS);
                     simd_waves[s].push_back({slot, w});
                 }
             }
@@ -437,20 +447,20 @@ void run_cdna3_windowed_scheduler(ExecutionContext& ctx, uint32_t total_wgs, uin
             for (size_t slot = 0; slot < cu.resident.size(); ) {
                 auto& rwg = cu.resident[slot];
                 uint32_t active_w = 0, barrier_w = 0;
-                for (uint32_t w = 0; w < ctx.waves_per_wg; w++) {
+                for (uint32_t w = 0; w < rwg.waves.size(); w++) {
                     if (rwg.ended[w]) continue;
                     active_w++;
                     if (rwg.at_barrier[w]) barrier_w++;
                 }
                 if (barrier_w > 0 && barrier_w == active_w) {
                     uint64_t b_cc = sync_barrier_cycles(rwg, ctx);
-                    for (uint32_t w = 0; w < ctx.waves_per_wg; w++) rwg.at_barrier[w] = false;
+                    std::fill(rwg.at_barrier.begin(), rwg.at_barrier.end(), false);
                     next_global_ready = std::min(next_global_ready, b_cc);
                     any_progress = true;
                 }
                 if (active_w == 0) {
                     uint64_t wg_end = 0;
-                    for (uint32_t w = 0; w < ctx.waves_per_wg; w++) {
+                    for (uint32_t w = 0; w < rwg.waves.size(); w++) {
                         wg_end = std::max(wg_end, rwg.waves[w]->cycle_count);
                         uint64_t wave_dur = (rwg.waves[w]->cycle_count >= rwg.start_cycle)
                             ? (rwg.waves[w]->cycle_count - rwg.start_cycle)
@@ -459,7 +469,7 @@ void run_cdna3_windowed_scheduler(ExecutionContext& ctx, uint32_t total_wgs, uin
                         ctx.accum_valu_cycles += rwg.waves[w]->valu_total_issue_cycles;
                         ctx.accum_wave_cycles += wave_dur;
                         emit_wave_trace_meta(ctx.trace_file, rwg.wg_flat, w,
-                            static_cast<uint32_t>((slot * ctx.waves_per_wg + w) % NUM_SIMDS),
+                            static_cast<uint32_t>((slot * ctx.nominal_waves_per_wg + w) % NUM_SIMDS),
                             *rwg.waves[w], wave_dur);
                     }
                     ctx.cu_wall_cycles[c] = std::max(ctx.cu_wall_cycles[c], wg_end);
@@ -511,7 +521,7 @@ void run_multi_wg_scheduler(ExecutionContext& ctx, uint32_t total_wgs) {
             if (!awg.active) continue;
 
             uint32_t active_waves = 0, barrier_count = 0;
-            for (uint32_t w = 0; w < ctx.waves_per_wg; w++) {
+            for (uint32_t w = 0; w < awg.waves.size(); w++) {
                 if (awg.ended[w]) continue;
                 active_waves++;
                 if (awg.at_barrier[w]) {
@@ -534,14 +544,14 @@ void run_multi_wg_scheduler(ExecutionContext& ctx, uint32_t total_wgs) {
             if (std::all_of(awg.ended.begin(), awg.ended.end(), [](bool e) { return e; })) {
                 if (ctx.cfg.enable_cycle_counting) {
                     uint64_t max_cc = 0;
-                    if (ctx.waves_per_wg <= NUM_SIMDS) {
-                        for (uint32_t w = 0; w < ctx.waves_per_wg; w++) {
+                    if (awg.waves.size() <= NUM_SIMDS) {
+                        for (uint32_t w = 0; w < awg.waves.size(); w++) {
                             max_cc = std::max(max_cc, awg.waves[w]->cycle_count);
                         }
                     } else {
                         uint64_t simd_max_cc[NUM_SIMDS] = {};
                         uint64_t simd_issue_sum[NUM_SIMDS] = {};
-                        for (uint32_t w = 0; w < ctx.waves_per_wg; w++) {
+                        for (uint32_t w = 0; w < awg.waves.size(); w++) {
                             uint32_t s = w % NUM_SIMDS;
                             simd_max_cc[s] = std::max(simd_max_cc[s], awg.waves[w]->cycle_count);
                             simd_issue_sum[s] += awg.waves[w]->insn_count * 4;
@@ -568,18 +578,18 @@ void run_multi_wg_scheduler(ExecutionContext& ctx, uint32_t total_wgs) {
 void run_single_wg_scheduler(ExecutionContext& ctx) {
     WorkgroupState wg;
     init_workgroup_waves(wg, ctx, 0u, 0u, 0ULL);
-    bool need_interleave = ctx.cfg.enable_cycle_counting && ctx.waves_per_wg > NUM_SIMDS;
+    bool need_interleave = ctx.cfg.enable_cycle_counting && wg.waves.size() > NUM_SIMDS;
 
     if (need_interleave) {
         std::vector<std::vector<uint32_t>> simd_waves(NUM_SIMDS);
-        for (uint32_t w = 0; w < ctx.waves_per_wg; w++) simd_waves[w % NUM_SIMDS].push_back(w);
+        for (uint32_t w = 0; w < wg.waves.size(); w++) simd_waves[w % NUM_SIMDS].push_back(w);
         uint64_t simd_cycle[NUM_SIMDS] = {};
         uint32_t next_on_simd[NUM_SIMDS] = {};
 
         for (;;) {
             uint32_t active = 0;
             bool all_at_barrier = true;
-            for (uint32_t w = 0; w < ctx.waves_per_wg; w++) {
+            for (uint32_t w = 0; w < wg.waves.size(); w++) {
                 if (wg.ended[w]) continue;
                 active++;
                 if (!wg.at_barrier[w]) all_at_barrier = false;
@@ -634,7 +644,7 @@ void run_single_wg_scheduler(ExecutionContext& ctx) {
     } else {
         for (;;) {
             uint32_t active_count = 0, barrier_count = 0;
-            for (uint32_t w = 0; w < ctx.waves_per_wg; w++) {
+            for (uint32_t w = 0; w < wg.waves.size(); w++) {
                 if (wg.ended[w]) continue;
                 active_count++;
                 if (wg.at_barrier[w]) {
@@ -656,7 +666,7 @@ void run_single_wg_scheduler(ExecutionContext& ctx) {
         }
         if (ctx.cfg.enable_cycle_counting) {
             uint64_t max_cc = 0;
-            for (uint32_t w = 0; w < ctx.waves_per_wg; w++) {
+            for (uint32_t w = 0; w < wg.waves.size(); w++) {
                 max_cc = std::max(max_cc, wg.waves[w]->cycle_count);
             }
             ctx.cu_wall_cycles[0] += max_cc;
@@ -681,6 +691,44 @@ bool launch_kernel(const KernelInfo& kernel, const LaunchConfig& cfg, std::strin
     if (total_cycles) *total_cycles = 0;
     if (stats) *stats = KernelStats();
 
+    uint32_t block_x = std::max(1u, cfg.block_x);
+    uint32_t block_y = std::max(1u, cfg.block_y);
+    uint32_t block_z = std::max(1u, cfg.block_z);
+    uint32_t grid_x  = std::max(1u, cfg.grid_x);
+    uint32_t grid_y  = std::max(1u, cfg.grid_y);
+    uint32_t grid_z  = std::max(1u, cfg.grid_z);
+
+    const bool has_z_dimension = grid_z > 1 || block_z > 1;
+    const bool has_y_dimension = grid_y > 1 || block_y > 1;
+    const uint16_t grid_dims = has_z_dimension ? 3 : (has_y_dimension ? 2 : 1);
+    if (kernel.uniform_work_group_size &&
+        (grid_x % block_x != 0 || grid_y % block_y != 0 || grid_z % block_z != 0)) {
+        error_msg = "Kernel requires a uniform workgroup size";
+        return false;
+    }
+
+    constexpr uint32_t max_block_dim = UINT16_MAX;
+    const uint64_t block_threads = static_cast<uint64_t>(block_x) * block_y;
+    if (block_x > max_block_dim || block_y > max_block_dim || block_z > max_block_dim ||
+        block_threads > UINT32_MAX / block_z) {
+        error_msg = "Workgroup dimensions exceed simulator limits";
+        return false;
+    }
+
+    const uint32_t wg_count_x = 1 + (grid_x - 1) / block_x;
+    const uint32_t wg_count_y = 1 + (grid_y - 1) / block_y;
+    const uint32_t wg_count_z = 1 + (grid_z - 1) / block_z;
+    const uint64_t wg_count_xy = static_cast<uint64_t>(wg_count_x) * wg_count_y;
+    if (wg_count_xy > UINT32_MAX / wg_count_z) {
+        error_msg = "Grid contains too many workgroups";
+        return false;
+    }
+    const uint32_t total_wgs = static_cast<uint32_t>(wg_count_xy * wg_count_z);
+    const bool wave32 = kernel.is_gfx1201 || kernel.wavefront_size == 32 ||
+                        (kernel.descriptor->kernel_code_properties & KCP_ENABLE_WAVEFRONT_SIZE32);
+    const uint32_t wave_sz = wave32 ? 32 : 64;
+    const auto waves_per_wg = static_cast<uint32_t>(1 + (block_threads * block_z - 1) / wave_sz);
+
     FILE* trace_file = nullptr;
     const char* trace_path = cfg.trace_path ? cfg.trace_path : std::getenv("GCNSIM_TRACE");
     if (trace_path && cfg.enable_cycle_counting) {
@@ -693,24 +741,9 @@ bool launch_kernel(const KernelInfo& kernel, const LaunchConfig& cfg, std::strin
         }
     }
 
-    uint32_t block_x = std::max(1u, cfg.block_x);
-    uint32_t block_y = std::max(1u, cfg.block_y);
-    uint32_t block_z = std::max(1u, cfg.block_z);
-    uint32_t grid_x  = std::max(1u, cfg.grid_x);
-    uint32_t grid_y  = std::max(1u, cfg.grid_y);
-    uint32_t grid_z  = std::max(1u, cfg.grid_z);
-
-    uint32_t wg_count_x = (grid_x + block_x - 1) / block_x;
-    uint32_t wg_count_y = (grid_y + block_y - 1) / block_y;
-    uint32_t wg_count_z = (grid_z + block_z - 1) / block_z;
-    uint32_t wave_sz = kernel.wavefront_size ? kernel.wavefront_size : WAVE_SIZE;
-    if (kernel.is_gfx1201) wave_sz = 32;
-    uint32_t waves_per_wg = (block_x * block_y * block_z + wave_sz - 1) / wave_sz;
-
     size_t kernarg_size = 0;
     std::vector<uint8_t> kernarg_buf = build_kernarg_buffer(
-        kernel, cfg, wg_count_x, wg_count_y, wg_count_z,
-        block_x, block_y, block_z, grid_x, grid_y, grid_z, kernarg_size);
+        kernel, cfg, block_x, block_y, block_z, grid_x, grid_y, grid_z, grid_dims, kernarg_size);
     const uint8_t* kernarg = kernarg_buf.data();
 
     struct ScopedMemRegistrations {
@@ -730,7 +763,7 @@ bool launch_kernel(const KernelInfo& kernel, const LaunchConfig& cfg, std::strin
 
     uint8_t dispatch_pkt[64] = {};
     build_dispatch_packet(kernel, block_x, block_y, block_z,
-                          grid_x, grid_y, grid_z, kernarg, dispatch_pkt);
+                          grid_x, grid_y, grid_z, kernarg, grid_dims, dispatch_pkt);
     mem_guard.add(dispatch_pkt, sizeof(dispatch_pkt), "dispatch_pkt");
 
     uint32_t num_cus = cfg.num_cus;
@@ -749,14 +782,13 @@ bool launch_kernel(const KernelInfo& kernel, const LaunchConfig& cfg, std::strin
 
     uint32_t lds_bytes = kernel.descriptor->group_segment_fixed_size + cfg.shared_mem_bytes;
     uint32_t scratch_per_lane = kernel.descriptor->private_segment_fixed_size;
-    uint32_t total_wgs = wg_count_x * wg_count_y * wg_count_z;
     uint32_t max_wgs_per_cu = kernel.is_gfx942
         ? compute_cdna3_max_wgs_per_cu(kernel, waves_per_wg, lds_bytes)
         : 1u;
 
     ExecutionContext ctx{
         kernel, cfg, kernarg, dispatch_pkt, global_cache.get(), trace_file,
-        block_x, block_y, block_z, wg_count_x, wg_count_y, wg_count_z,
+        block_x, block_y, block_z, grid_x, grid_y, grid_z, wg_count_x, wg_count_y,
         wave_sz, waves_per_wg, lds_bytes, scratch_per_lane, scratch_per_lane * wave_sz,
         num_cus, std::vector<uint64_t>(num_cus, 0), 0, 0, 0
     };

@@ -31,8 +31,7 @@
 namespace gcnsim {
 
 // Forward declaration from metadata_parser.cpp
-std::vector<KernelArgInfo> parse_metadata_note(const uint8_t* note_data, size_t note_size,
-                                                const std::string& kernel_name);
+bool parse_metadata_note(const uint8_t* note_data, size_t note_size, KernelInfo& kernel);
 
 
 std::optional<HsacoModule> load_hsaco(const std::string& path, std::string& error_msg) {
@@ -285,20 +284,15 @@ std::optional<HsacoModule> load_hsaco_from_memory(const uint8_t* memory_data, si
 
             size_t code_size = code_size_from_sec;
 
-            // Parse arg info from metadata across all SHT_NOTE sections
-            std::vector<KernelArgInfo> args;
-            for (const auto& nb : note_bufs) {
-                args = parse_metadata_note(nb.data(), nb.size(), kernel_name);
-                if (!args.empty()) break;
-            }
-
             KernelInfo ki;
-            ki.name       = kernel_name;
+            ki.name = kernel_name;
+            for (const auto& nb : note_bufs) {
+                if (parse_metadata_note(nb.data(), nb.size(), ki)) break;
+            }
             ki.descriptor = kd;
             ki.code_ptr   = code_ptr;
             ki.code_vma   = code_vma;
             ki.code_size  = code_size;
-            ki.args       = std::move(args);
             ki.hsaco_data = data;
             ki.hsaco_size = data_size;
             ki.elf_flags  = mod.elf_flags;
