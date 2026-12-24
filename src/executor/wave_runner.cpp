@@ -857,7 +857,11 @@ void execute_instruction(WavefrontState& wave, const Instruction& inst) {
        << std::dec << " wg=(" << wave.workgroup_id[0] << ","
        << wave.workgroup_id[1] << "," << wave.workgroup_id[2]
        << ") wave=" << wave.trace_wave_id;
-    if (!allow_unimplemented_opcodes()) {
+    if (wave.debug_fault_hook || !allow_unimplemented_opcodes()) {
+        if (wave.debug_fault_hook) {
+            wave.pc = wave.last_pc;
+            wave.debug_fault_hook(wave, ss.str());
+        }
         throw UnsupportedInstructionException(
             wave.last_pc, inst.encoding[0], inst.encoding[1], (int)inst.opcode, ss.str());
     }

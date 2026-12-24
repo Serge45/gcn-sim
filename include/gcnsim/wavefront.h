@@ -5,6 +5,7 @@
 #include <cstring>
 #include <vector>
 #include <functional>
+#include <string>
 
 namespace gcnsim { class CacheModel; }
 
@@ -101,6 +102,7 @@ struct WavefrontState {
 
     // Debug hook — if non-null, called at the start of every instruction execution (before decode/execution)
     std::function<void(WavefrontState& wave)> debug_hook = nullptr;
+    std::function<void(WavefrontState&, const std::string&)> debug_fault_hook;
 
     void reset_zero() {
         std::memset(sgpr, 0, sizeof(sgpr));

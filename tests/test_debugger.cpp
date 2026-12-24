@@ -92,8 +92,7 @@ TEST(DwarfParserTest, AddressFromLocationMapping) {
 
 TEST(DebuggerTest, ExpressionEvaluation) {
     Debugger db;
-    WavefrontState wave;
-    std::memset(&wave, 0, sizeof(WavefrontState));
+    WavefrontState wave{};
     
     // Initialize registers with distinct values
     wave.sgpr[0] = 0xdeadbeef;
@@ -166,6 +165,21 @@ TEST(DebuggerTest, ExpressionEvaluation) {
     // so we just check it starts with "3.14"
     std::string val_str = db.evaluate_var_expr(wave, "val");
     EXPECT_EQ(val_str.substr(0, 4), "3.14");
+}
+
+TEST(DebuggerTest, PartialWorkgroupKeepsNominalThreadIdStride) {
+    Debugger db;
+    db.cfg.block_x = 128;
+    WavefrontState wave{};
+    wave.wave_size = 64;
+    wave.waves_per_wg = 2;
+    wave.trace_wave_id = 1;
+    EXPECT_EQ(db.get_thread_id(wave), 2u);
+
+    wave.trace_wg_flat_id = 1;
+    wave.waves_per_wg = 1;
+    wave.trace_wave_id = 0;
+    EXPECT_EQ(db.get_thread_id(wave), 3u);
 }
 
 } // namespace gcnsim

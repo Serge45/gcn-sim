@@ -76,6 +76,7 @@ int main(int argc, char** argv) {
         db.cfg.grid_x = 256; db.cfg.grid_y = 1; db.cfg.grid_z = 1;
         db.cfg.block_x = 256; db.cfg.block_y = 1; db.cfg.block_z = 1;
         db.cfg.debug_hook = global_debug_hook;
+        db.cfg.debug_fault_hook = global_debug_fault_hook;
         file_loaded = true;
         return true;
     };
@@ -149,16 +150,19 @@ int main(int argc, char** argv) {
         while (!db.exited) {
             std::cout << "(gdb) " << std::flush;
             if (!std::getline(std::cin, line)) break;
-            if (!host_args.empty() && (line.find("run") == 0 || line.find("r") == 0)) run_host_app();
             std::stringstream ss(line); std::string cmd; ss >> cmd;
             if (cmd == "file") {
                 std::string path; ss >> path;
                 if (!path.empty() && try_load_file(path)) std::cout << "Loaded " << path << "\n";
             } else if (cmd == "run" || cmd == "r") {
+                if (!host_args.empty()) run_host_app();
                 if (!file_loaded) { std::cout << "No kernel loaded.\n"; continue; }
-                std::string err; gcnsim::launch_kernel(db.kernel, db.cfg, err);
+                std::string err;
+                if (!gcnsim::launch_kernel(db.kernel, db.cfg, err)) std::cerr << err << '\n';
+                db.waves.clear();
+                db.active_workgroup.reset();
             } else if (cmd == "quit" || cmd == "q") break;
-            else db.handle_command(parse_gdb_mi(line));
+            else db.handle_cli_command(line);
         }
     }
 

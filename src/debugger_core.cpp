@@ -24,10 +24,25 @@ void global_debug_hook(WavefrontState& wave) {
     }
 }
 
+void global_debug_fault_hook(WavefrontState& wave, const std::string& fault) {
+    if (g_debugger) g_debugger->debug_hook_impl(wave, fault);
+}
+
 static bool addr_is_valid(uint64_t addr) {
     if (addr < 4096) return false;
     void* page = (void*)(addr & ~(uint64_t)4095);
     return msync(page, 1, MS_ASYNC) == 0;
+}
+
+static const char* target_name(TargetArch arch) {
+    switch (arch) {
+        case TargetArch::GFX908: return "gfx908";
+        case TargetArch::GFX90A: return "gfx90a";
+        case TargetArch::GFX942: return "gfx942";
+        case TargetArch::GFX950: return "gfx950";
+        case TargetArch::GFX1201: return "gfx1201";
+    }
+    return "unknown";
 }
 
 std::vector<std::string> Debugger::init_reg_names() {
@@ -86,9 +101,11 @@ std::string Debugger::get_frame_info(const WavefrontState& wave, const std::stri
     return frame;
 }
 
-int Debugger::get_thread_id(const WavefrontState& wave) {
-    uint32_t wpw = std::max(1u, wave.waves_per_wg);
-    return static_cast<int>(wave.trace_wg_flat_id * wpw + wave.trace_wave_id + 1);
+uint64_t Debugger::get_thread_id(const WavefrontState& wave) {
+    const uint64_t block_threads = uint64_t(std::max(1u, cfg.block_x))
+                                 * std::max(1u, cfg.block_y) * std::max(1u, cfg.block_z);
+    const uint64_t waves_per_block = 1 + (block_threads - 1) / std::max(1u, wave.wave_size);
+    return wave.trace_wg_flat_id * waves_per_block + wave.trace_wave_id + 1;
 }
 
 std::string Debugger::evaluate_expr(const WavefrontState& wave, const std::string& expr) {
@@ -283,17 +300,14 @@ void Debugger::print_source_context(const std::string& filepath, uint32_t line_n
     }
 }
 
-void Debugger::debug_hook_impl(WavefrontState& wave) {
-    bool found = false;
-    int tid = get_thread_id(wave);
-    for (size_t i = 0; i < waves.size(); ++i) {
-        if (waves[i] == &wave || get_thread_id(*waves[i]) == tid) {
-            waves[i] = &wave;
-            found = true;
-            break;
-        }
+void Debugger::debug_hook_impl(WavefrontState& wave, const std::string& fault) {
+    // The scheduler can free or reuse another workgroup's wave storage.
+    if (active_workgroup != wave.trace_wg_flat_id) {
+        waves.clear();
+        active_wave_idx = 0;
+        active_workgroup = wave.trace_wg_flat_id;
     }
-    if (!found) waves.push_back(&wave);
+    if (std::find(waves.begin(), waves.end(), &wave) == waves.end()) waves.push_back(&wave);
 
     bool is_bkpt = false;
     int bkpt_id = -1;
@@ -301,7 +315,7 @@ void Debugger::debug_hook_impl(WavefrontState& wave) {
         if (bp.address == wave.pc) { is_bkpt = true; bkpt_id = bp.id; break; }
     }
 
-    if (stepping_line && !is_bkpt) {
+    if (stepping_line && !is_bkpt && fault.empty()) {
         std::string curr_file;
         uint32_t curr_line = 0;
         uint64_t absolute_pc = kernel.code_vma + wave.pc;
@@ -316,7 +330,7 @@ void Debugger::debug_hook_impl(WavefrontState& wave) {
         single_stepping = true;
     }
 
-    if (is_bkpt || single_stepping) {
+    if (is_bkpt || single_stepping || !fault.empty()) {
         stepping_line = false;
         for (size_t i = 0; i < waves.size(); ++i) if (waves[i] == &wave) { active_wave_idx = i; break; }
 
@@ -329,7 +343,7 @@ void Debugger::debug_hook_impl(WavefrontState& wave) {
         }
 
         if (wave.pc == 0) skipping_headers = true;
-        if (skipping_headers && is_header && !is_bkpt) {
+        if (skipping_headers && is_header && !is_bkpt && fault.empty()) {
             single_stepping = true; return;
         }
         skipping_headers = false;
@@ -340,9 +354,14 @@ void Debugger::debug_hook_impl(WavefrontState& wave) {
                 mi_printf("~\"add-symbol-file -readnow %s 0x%llx\\n\"\n", hsaco_path.c_str(), (unsigned long long)kernel.code_vma);
                 last_kernel_loaded = kernel.name;
             }
-            std::string stop_reason = is_bkpt ? "breakpoint-hit" : "end-stepping-range";
+            std::string stop_reason = !fault.empty() ? "unsupported-instruction" :
+                                      is_bkpt ? "breakpoint-hit" : "end-stepping-range";
             std::string stop_rec = "*stopped,reason=\"" + stop_reason + "\"";
-            if (is_bkpt) stop_rec += ",bkptno=\"" + std::to_string(bkpt_id) + "\"";
+            if (!fault.empty()) {
+                stop_rec += ",arch=\"" + std::string(target_name(kernel.arch)) + "\",msg=\"" + fault + "\"";
+            } else if (is_bkpt) {
+                stop_rec += ",bkptno=\"" + std::to_string(bkpt_id) + "\"";
+            }
             stop_rec += "," + get_frame_info(wave, kernel.name) + ",thread-id=\"" + std::to_string(get_thread_id(wave)) + "\",stopped-threads=\"all\"";
             mi_printf("%s\n", stop_rec.c_str());
 
@@ -367,7 +386,9 @@ void Debugger::debug_hook_impl(WavefrontState& wave) {
                 }
             }
         } else {
-            if (!file.empty()) {
+            if (!fault.empty()) {
+                std::cerr << target_name(kernel.arch) << ' ' << fault << '\n';
+            } else if (!file.empty()) {
                 std::cout << "\032\032" << file << ":" << line_num << ":0:beg:0x" << std::hex << absolute_pc << std::dec << "\n";
                 print_source_context(file, line_num);
             } else {
@@ -466,8 +487,9 @@ void Debugger::handle_command(const GdbMiCommand& cmd) {
             mi_printf("%s^running\n", token.c_str());
             running = true;
             std::string err;
-            gcnsim::launch_kernel(kernel, cfg, err);
-            exit(0);
+            const bool ok = gcnsim::launch_kernel(kernel, cfg, err);
+            if (!ok) std::cerr << err << '\n';
+            exit(ok ? 0 : 1);
         }
     }
     else if (cmd.command == "-exec-continue") {
@@ -501,10 +523,10 @@ void Debugger::handle_command(const GdbMiCommand& cmd) {
         for (size_t i = 0; i < waves.size(); ++i) {
             if (i > 0) res += ",";
             WavefrontState* w = waves[i];
-            char tid[16]; sprintf(tid, "%d", get_thread_id(*w));
+            std::string tid = std::to_string(get_thread_id(*w));
             char pc_hex[64]; sprintf(pc_hex, "0x%016llx", (unsigned long long)(kernel.code_vma + w->pc));
             
-            res += "{id=\"" + std::string(tid) + "\",target-id=\"Wave " + std::to_string(w->trace_wave_id) + " (WG " + std::to_string(w->workgroup_id[0]) + "," + std::to_string(w->workgroup_id[1]) + "," + std::to_string(w->workgroup_id[2]) + ")\"";
+            res += "{id=\"" + tid + "\",target-id=\"Wave " + std::to_string(w->trace_wave_id) + " (WG " + std::to_string(w->workgroup_id[0]) + "," + std::to_string(w->workgroup_id[1]) + "," + std::to_string(w->workgroup_id[2]) + ")\"";
             
             std::string file;
             uint32_t line = 0;
@@ -515,9 +537,7 @@ void Debugger::handle_command(const GdbMiCommand& cmd) {
             res += "}}";
         }
         res += "]";
-        char curr_tid[16];
-        sprintf(curr_tid, "%d", wave ? get_thread_id(*wave) : 1);
-        res += ",current-thread-id=\"" + std::string(curr_tid) + "\"";
+        res += ",current-thread-id=\"" + std::to_string(wave ? get_thread_id(*wave) : 1) + "\"";
         mi_printf("%s\n", res.c_str());
     }
     else if (cmd.command == "-thread-list-ids") {
@@ -527,14 +547,12 @@ void Debugger::handle_command(const GdbMiCommand& cmd) {
             res += "\"" + std::to_string(get_thread_id(*waves[i])) + "\"";
         }
         res += "]";
-        char curr_tid[16];
-        sprintf(curr_tid, "%d", wave ? get_thread_id(*wave) : 1);
-        res += ",current-thread-id=\"" + std::string(curr_tid) + "\"";
+        res += ",current-thread-id=\"" + std::to_string(wave ? get_thread_id(*wave) : 1) + "\"";
         mi_printf("%s\n", res.c_str());
     }
     else if (cmd.command == "-thread-select") {
         if (!cmd.args.empty()) {
-            int tid = std::stoi(cmd.args[0]);
+            uint64_t tid = std::stoull(cmd.args[0]);
             bool found = false;
             for (size_t i = 0; i < waves.size(); ++i) {
                 if (get_thread_id(*waves[i]) == tid) {
@@ -543,9 +561,10 @@ void Debugger::handle_command(const GdbMiCommand& cmd) {
                     break;
                 }
             }
-            wave = waves[active_wave_idx];
-            if (found && wave) {
-                mi_printf("%s^done,new-thread-id=\"%d\",frame=%s\n", token.c_str(), tid, get_frame_info(*wave, kernel.name).c_str());
+            if (found) {
+                wave = waves[active_wave_idx];
+                mi_printf("%s^done,new-thread-id=\"%llu\",frame=%s\n", token.c_str(),
+                          static_cast<unsigned long long>(tid), get_frame_info(*wave, kernel.name).c_str());
             } else {
                 mi_printf("%s^error,msg=\"Thread ID not found\"\n", token.c_str());
             }
@@ -701,8 +720,9 @@ void Debugger::handle_command(const GdbMiCommand& cmd) {
         var_objects[name] = expr;
         std::string val = wave ? evaluate_var_expr(*wave, expr) : "N/A";
         
-        mi_printf("%s^done,name=\"%s\",numchild=\"0\",value=\"%s\",type=\"expression\",thread-id=\"%d\",has_more=\"0\"\n",
-                  token.c_str(), name.c_str(), val.c_str(), wave ? get_thread_id(*wave) : 1);
+        const std::string tid = std::to_string(wave ? get_thread_id(*wave) : 1);
+        mi_printf("%s^done,name=\"%s\",numchild=\"0\",value=\"%s\",type=\"expression\",thread-id=\"%s\",has_more=\"0\"\n",
+                  token.c_str(), name.c_str(), val.c_str(), tid.c_str());
     }
     else if (cmd.command == "-var-update") {
         std::string name = cmd.args.empty() ? "*" : cmd.args[0];
@@ -923,7 +943,7 @@ void Debugger::handle_cli_command(const std::string& cli_cmd) {
         }
     }
     else if (cmd == "thread" || cmd == "t") {
-        int tid = 0;
+        uint64_t tid = 0;
         if (ss >> tid) {
             bool found = false;
             for (size_t i = 0; i < waves.size(); ++i) {
@@ -934,7 +954,7 @@ void Debugger::handle_cli_command(const std::string& cli_cmd) {
                 }
             }
             if (found && wave) {
-                if (mi_mode) mi_printf("~\"[Switching to thread %d]\\n\"\n", tid);
+                if (mi_mode) mi_printf("~\"[Switching to thread %s]\\n\"\n", std::to_string(tid).c_str());
                 else std::cout << "[Switching to thread " << tid << "]\n";
             }
         }

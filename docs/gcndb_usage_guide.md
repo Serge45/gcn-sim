@@ -36,7 +36,7 @@ Once inside the `(gdb)` prompt, you can use standard GDB commands:
   * `x/4xw 0x7fffffffd000`: Examine memory at the specified address (4 hexadecimal words).
   * `disassemble` (or `disas`): Disassemble 32 bytes of instructions around the current PC.
 * **Inspecting Threads (Wavefronts)**:
-  * `info threads` (or `i thread`): List all active wavefront threads, showing their Wavefront ID, Workgroup, and current PC.
+  * `info threads` (or `i thread`): List the wavefronts encountered in the current workgroup, with their IDs and PCs.
   * `thread <id>` (or `t <id>`): Switch active focus to the specified wavefront thread.
 
 ---
@@ -129,3 +129,54 @@ You can run and debug the client application under `gcndb`:
 ```
 
 When `gcndb` stops at the launch of `generated_gemm`, you can step through the assembly instructions, set breakpoints on assembly source lines, and inspect ACC/VGPR/SGPR registers.
+
+## 5. Replay a wrong-lane store on the CPU
+
+Build the usual test targets with ROCm installed. This case uses the same
+`debugger_replay_app` launcher and `debugger_tail_gfx90a.hsaco` on CPU or GPU.
+The launcher rebuilds the output pointer from a fresh allocation and fills the
+buffer with sentinels. It launches 67 work-items with a block size of 64.
+
+```sh
+ctest --test-dir build -R '^test_hijack_debugger_replay$' --output-on-failure
+GCN_SIM_ARCH=gfx90a ./build/gcndb --args ./build/tests/debugger_replay_app \
+    ./build/tests/debugger_tail_gfx90a.hsaco wrong-lane
+```
+
+Enter `break *0x38` and `run`. Continue from kernel entry, then continue past the
+first workgroup's breakpoint. At the second workgroup, run `p $exec`, `si`,
+and `p $exec` again. The mask changes from `0x7` to `0x3`, so lane 1 stays
+active. Step twice more to the store at kernel offset `0x44`. At this stop,
+`p $v1[1]` gives the output index `0x41` and `p $v2[1]` gives the byte
+offset `0x104`. Continue and the launcher reports the mismatch at byte 260
+and exits with status 2. Run the same case with `fixed` to see the mask
+change to `0x5` and the launcher exit successfully. Set the ROCm library
+search path for your installation if the launcher cannot find its HIP runtime.
+
+The CTest case also checks that `unsupported` stops on the failing instruction.
+While paused, the CLI reports the target, instruction encoding, and kernel PC.
+MI exposes the same details in the `unsupported-instruction` stop record.
+Continuing from this stop fails the kernel launch.
+
+### Compare the fixture against a gfx90a GPU
+
+On a ROCm host with a compatible `gfx90a:xnack-` GPU selected, use the same
+launcher and HSACO for both runs. The output files contain every 32-bit word,
+including the sentinels after the end of the grid.
+
+```sh
+(
+    set -eu
+    build_dir="$(realpath build)"
+    app="$build_dir/tests/debugger_replay_app"
+    hsaco="$build_dir/tests/debugger_tail_gfx90a.hsaco"
+    env -u LD_PRELOAD "$app" "$hsaco" fixed > gfx90a-hardware.txt
+    GCN_SIM_ARCH=gfx90a GCNSIM_HIJACK=1 LD_PRELOAD="$build_dir/libgcnsim_hip.so" \
+        "$app" "$hsaco" fixed > gfx90a-simulator.txt
+    diff -u gfx90a-hardware.txt gfx90a-simulator.txt
+)
+```
+
+Save the GPU model and ROCm and compiler versions alongside the two outputs
+when recording a hardware baseline. The launcher reports the first mismatch
+against the fixture's expected buffer and returns a failure status.

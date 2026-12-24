@@ -275,6 +275,7 @@ void init_workgroup_waves(WorkgroupState& wg, const ExecutionContext& ctx,
         ws.trace_wave_id = w;
         ws.trace_wg_flat_id = flat_idx;
         ws.debug_hook = ctx.cfg.debug_hook;
+        ws.debug_fault_hook = ctx.cfg.debug_fault_hook;
     }
     wg.active = true;
 }

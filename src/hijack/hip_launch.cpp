@@ -61,6 +61,7 @@ bool attach_debugger_if_needed(const gcnsim::KernelInfo* ki, const gcnsim::Launc
             ~DebuggerResetGuard() { gcnsim::set_global_debugger(nullptr); }
         } dbg_reset_guard;
         db.cfg.debug_hook = gcnsim::global_debug_hook;
+        db.cfg.debug_fault_hook = gcnsim::global_debug_fault_hook;
         db.single_stepping = true; // start paused
         
         std::string err;

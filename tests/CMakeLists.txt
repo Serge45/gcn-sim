@@ -134,6 +134,42 @@ if(HIPCC)
     )
     add_custom_target(real_rocm_app_target ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/real_rocm_app)
 
+    find_package(Python3 COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME test_hijack_debugger_mi
+                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_mi_flow.py
+                         $<TARGET_FILE:gcndb> ${CMAKE_CURRENT_BINARY_DIR}/real_rocm_app)
+    endif()
+
+    if(AMDGPU_CLANG)
+        set(REPLAY_APP ${CMAKE_CURRENT_BINARY_DIR}/debugger_replay_app)
+        set(REPLAY_HSACO ${CMAKE_CURRENT_BINARY_DIR}/debugger_tail_gfx90a.hsaco)
+        add_custom_command(
+            OUTPUT ${REPLAY_APP}
+            COMMAND ${HIPCC} -std=c++17 --offload-arch=gfx90a
+                    ${CMAKE_CURRENT_SOURCE_DIR}/debugger_replay_app.cpp -o ${REPLAY_APP}
+            DEPENDS debugger_replay_app.cpp
+            VERBATIM)
+        add_custom_command(
+            OUTPUT ${REPLAY_HSACO}
+            COMMAND ${AMDGPU_CLANG} -x assembler -target amdgcn-amd-amdhsa
+                    -mcpu=gfx90a:xnack- -mcode-object-version=4 -g -c
+                    ${CMAKE_CURRENT_SOURCE_DIR}/debugger_tail_gfx90a.s
+                    -o debugger_tail_gfx90a.o
+            COMMAND ${AMDGPU_CLANG} -target amdgcn-amd-amdhsa -mcpu=gfx90a:xnack-
+                    debugger_tail_gfx90a.o -o ${REPLAY_HSACO}
+            BYPRODUCTS debugger_tail_gfx90a.o
+            DEPENDS debugger_tail_gfx90a.s
+            VERBATIM)
+        add_custom_target(debugger_replay_fixture ALL DEPENDS ${REPLAY_APP} ${REPLAY_HSACO})
+        if(Python3_Interpreter_FOUND)
+            add_test(NAME test_hijack_debugger_replay
+                     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_mi_flow.py
+                             $<TARGET_FILE:gcndb> ${REPLAY_APP} ${REPLAY_HSACO})
+            set_tests_properties(test_hijack_debugger_replay PROPERTIES TIMEOUT 125)
+        endif()
+    endif()
+
     # hipblaslt_gemm_bench (Production hipBLASLt GEMM benchmark on gcn-sim)
     if(EXISTS "/opt/rocm/lib/libhipblaslt.so" OR EXISTS "/opt/rocm-7.0.0/lib/libhipblaslt.so")
         add_custom_command(

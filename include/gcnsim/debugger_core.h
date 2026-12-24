@@ -21,8 +21,8 @@ struct Breakpoint {
 class Debugger {
 public:
     HsacoModule module;
-    KernelInfo kernel;
-    LaunchConfig cfg;
+    KernelInfo kernel{};
+    LaunchConfig cfg{};
     DwarfParser dwarf;
     std::string hsaco_path;
 
@@ -38,6 +38,7 @@ public:
 
     // Active wavefronts for the current workgroup
     std::vector<WavefrontState*> waves;
+    std::optional<uint32_t> active_workgroup;
     uint32_t active_wave_idx = 0;
     uint32_t active_lane = 0;
 
@@ -65,7 +66,7 @@ public:
     void mi_printf(const char* fmt, ...);
 
     // Core debugger loop for integration
-    void debug_hook_impl(WavefrontState& wave);
+    void debug_hook_impl(WavefrontState& wave, const std::string& fault = {});
     void handle_command(const GdbMiCommand& cmd);
     void handle_cli_command(const std::string& cli_cmd);
     void run_repl();
@@ -79,7 +80,7 @@ public:
     std::string evaluate_expr(const WavefrontState& wave, const std::string& expr);
     std::string evaluate_var_expr(const WavefrontState& wave, const std::string& expr) const;
     std::string get_frame_info(const WavefrontState& wave, const std::string& func_name);
-    int get_thread_id(const WavefrontState& wave);
+    uint64_t get_thread_id(const WavefrontState& wave);
     void print_source_context(const std::string& filepath, uint32_t line_num);
     uint64_t evaluate_address(const std::string& expr);
 
@@ -90,5 +91,6 @@ private:
 // Global accessor for hooks
 void set_global_debugger(Debugger* db);
 void global_debug_hook(WavefrontState& wave);
+void global_debug_fault_hook(WavefrontState& wave, const std::string& fault);
 
 } // namespace gcnsim

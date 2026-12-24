@@ -18,6 +18,7 @@ struct LaunchConfig {
     const char* trace_path = nullptr;    // if non-null, write Chrome Trace to this file
     std::function<void(WavefrontState& wave)> debug_hook = nullptr; // hook callback for debugger
     uint32_t num_cus = 0;                // number of CUs (0 = auto: 256 for CDNA4 gfx950, 304 for CDNA3 gfx942, 104 for CDNA2 gfx90a, 120 for CDNA1 gfx908)
+    std::function<void(WavefrontState&, const std::string&)> debug_fault_hook;
 };
 
 struct KernelStats {
