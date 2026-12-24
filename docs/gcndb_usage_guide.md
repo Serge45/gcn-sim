@@ -180,3 +180,9 @@ including the sentinels after the end of the grid.
 Save the GPU model and ROCm and compiler versions alongside the two outputs
 when recording a hardware baseline. The launcher reports the first mismatch
 against the fixture's expected buffer and returns a failure status.
+
+The fixture was verified on an AMD Instinct MI210 (`gfx90a:sramecc+:xnack-`)
+with ROCm 7.0.0 and a code object built by ROCm Clang 20.0.0. The simulator and
+GPU matched all 128 output words for both `fixed` and `wrong-lane`. In
+`wrong-lane`, both reported byte offset 260 as the first mismatch against the
+fixture's expected buffer and exited with status 2.

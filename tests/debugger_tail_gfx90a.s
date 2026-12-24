@@ -1,6 +1,7 @@
     .text
     .amdgcn_target "amdgcn-amd-amdhsa--gfx90a:xnack-"
     .globl debugger_tail
+    .type debugger_tail,@function
     .p2align 8
 debugger_tail:
     // s[0:1]: kernarg, s2: workgroup x, v0: local lane index.
@@ -25,9 +26,11 @@ debugger_tail:
 .Lunsupported:
     .long 0xffffffff
     s_endpgm
+    .size debugger_tail, .-debugger_tail
 
     .rodata
     .p2align 6
+    .protected debugger_tail.kd
     .amdhsa_kernel debugger_tail
         .amdhsa_kernarg_size 16
         .amdhsa_user_sgpr_kernarg_segment_ptr 1
