@@ -1,11 +1,40 @@
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include <hipblaslt/hipblaslt.h>
 #include <iostream>
 #include <vector>
 #include <cmath>
+#include <cstring>
+#include <limits>
 #include <iomanip>
+#include <stdexcept>
+#include <string>
 
-int main(int argc, char* argv[]) {
+namespace {
+
+void check_status(hipError_t status, const char* operation) {
+    if (status != hipSuccess) {
+        throw std::runtime_error(std::string(operation) + ": " + hipGetErrorString(status));
+    }
+}
+
+void check_status(hipblasStatus_t status, const char* operation) {
+    if (status != HIPBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error(std::string(operation) + ": status " + std::to_string(status));
+    }
+}
+
+size_t matrix_bytes(size_t rows, size_t cols) {
+    constexpr size_t max_elements = std::numeric_limits<size_t>::max() / sizeof(uint16_t);
+    if (rows > max_elements / cols) {
+        throw std::runtime_error("Matrix size is too large");
+    }
+    return rows * cols * sizeof(uint16_t);
+}
+
+} // namespace
+
+int main(int argc, char* argv[]) try {
     int64_t M = 64;
     int64_t N = 64;
     int64_t K = 64;
@@ -16,6 +45,10 @@ int main(int argc, char* argv[]) {
         K = std::atoll(argv[3]);
     }
 
+    if (M <= 0 || N <= 0 || K <= 0) {
+        throw std::runtime_error("Matrix dimensions must be positive");
+    }
+
     std::cout << "========================================================\n"
               << "       hipBLASLt GEMM Benchmark on gcn-sim             \n"
               << "========================================================\n"
@@ -23,7 +56,7 @@ int main(int argc, char* argv[]) {
 
     // 1. Query Device Properties
     hipDeviceProp_t prop;
-    hipGetDeviceProperties(&prop, 0);
+    check_status(hipGetDeviceProperties(&prop, 0), "hipGetDeviceProperties");
     std::cout << " Target Device:     " << prop.name << "\n"
               << " GCN Architecture:  " << prop.gcnArchName << "\n"
               << " Compute Units:     " << prop.multiProcessorCount << " CUs\n"
@@ -31,75 +64,72 @@ int main(int argc, char* argv[]) {
 
     // 2. Initialize hipBLASLt Handle
     hipblasLtHandle_t handle = nullptr;
-    hipblasStatus_t status = hipblasLtCreate(&handle);
-    if (status != HIPBLAS_STATUS_SUCCESS) {
-        std::cerr << "[-] Failed to initialize hipBLASLt handle (status=" << status << ")\n";
-        return 1;
-    }
+    check_status(hipblasLtCreate(&handle), "hipblasLtCreate");
     std::cout << "[+] hipblasLtCreate initialized successfully.\n";
 
     // 3. Allocate Host & Device Buffers (FP16 elements)
-    size_t size_A = M * K * sizeof(uint16_t);
-    size_t size_B = K * N * sizeof(uint16_t);
-    size_t size_C = M * N * sizeof(uint16_t);
-    size_t size_D = M * N * sizeof(uint16_t);
+    size_t size_A = matrix_bytes(M, K);
+    size_t size_B = matrix_bytes(K, N);
+    size_t size_C = matrix_bytes(M, N);
+    size_t size_D = size_C;
 
-    std::vector<uint16_t> h_A(M * K, 0x3c00); // 1.0 in FP16
-    std::vector<uint16_t> h_B(K * N, 0x3c00); // 1.0 in FP16
-    std::vector<uint16_t> h_C(M * N, 0x0000); // 0.0 in FP16
-    std::vector<uint16_t> h_D(M * N, 0x0000);
+    std::vector<uint16_t> h_A(size_A / sizeof(uint16_t), 0x3c00); // 1.0 in FP16
+    std::vector<uint16_t> h_B(size_B / sizeof(uint16_t), 0x3c00); // 1.0 in FP16
+    std::vector<uint16_t> h_C(size_C / sizeof(uint16_t), 0x0000); // 0.0 in FP16
+    std::vector<uint16_t> h_D(size_D / sizeof(uint16_t), 0x0000);
 
     void *d_A = nullptr, *d_B = nullptr, *d_C = nullptr, *d_D = nullptr;
-    hipMalloc(&d_A, size_A);
-    hipMalloc(&d_B, size_B);
-    hipMalloc(&d_C, size_C);
-    hipMalloc(&d_D, size_D);
+    check_status(hipMalloc(&d_A, size_A), "hipMalloc");
+    check_status(hipMalloc(&d_B, size_B), "hipMalloc");
+    check_status(hipMalloc(&d_C, size_C), "hipMalloc");
+    check_status(hipMalloc(&d_D, size_D), "hipMalloc");
     std::cout << "[+] Buffers allocated: d_A=" << d_A << ", d_B=" << d_B << ", d_C=" << d_C << ", d_D=" << d_D << "\n";
 
-    hipMemcpy(d_A, h_A.data(), size_A, hipMemcpyHostToDevice);
-    hipMemcpy(d_B, h_B.data(), size_B, hipMemcpyHostToDevice);
-    hipMemcpy(d_C, h_C.data(), size_C, hipMemcpyHostToDevice);
+    check_status(hipMemcpy(d_A, h_A.data(), size_A, hipMemcpyHostToDevice), "hipMemcpy");
+    check_status(hipMemcpy(d_B, h_B.data(), size_B, hipMemcpyHostToDevice), "hipMemcpy");
+    check_status(hipMemcpy(d_C, h_C.data(), size_C, hipMemcpyHostToDevice), "hipMemcpy");
 
     // 4. Create Matrix Layouts
     hipblasLtMatrixLayout_t matA = nullptr, matB = nullptr, matC = nullptr, matD = nullptr;
-    hipblasLtMatrixLayoutCreate(&matA, HIP_R_16F, M, K, M);
-    hipblasLtMatrixLayoutCreate(&matB, HIP_R_16F, K, N, K);
-    hipblasLtMatrixLayoutCreate(&matC, HIP_R_16F, M, N, M);
-    hipblasLtMatrixLayoutCreate(&matD, HIP_R_16F, M, N, M);
+    check_status(hipblasLtMatrixLayoutCreate(&matA, HIP_R_16F, M, K, M), "hipblasLtMatrixLayoutCreate");
+    check_status(hipblasLtMatrixLayoutCreate(&matB, HIP_R_16F, K, N, K), "hipblasLtMatrixLayoutCreate");
+    check_status(hipblasLtMatrixLayoutCreate(&matC, HIP_R_16F, M, N, M), "hipblasLtMatrixLayoutCreate");
+    check_status(hipblasLtMatrixLayoutCreate(&matD, HIP_R_16F, M, N, M), "hipblasLtMatrixLayoutCreate");
 
     // 5. Create Matmul Descriptor & Preference
     hipblasLtMatmulDesc_t matmulDesc = nullptr;
-    hipblasLtMatmulDescCreate(&matmulDesc, HIPBLAS_COMPUTE_32F, HIP_R_32F);
+    check_status(hipblasLtMatmulDescCreate(&matmulDesc, HIPBLAS_COMPUTE_32F, HIP_R_32F), "hipblasLtMatmulDescCreate");
 
     hipblasLtMatmulPreference_t pref = nullptr;
-    hipblasLtMatmulPreferenceCreate(&pref);
+    check_status(hipblasLtMatmulPreferenceCreate(&pref), "hipblasLtMatmulPreferenceCreate");
     size_t maxWorkspaceSize = 32 * 1024 * 1024;
-    hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-                                          &maxWorkspaceSize, sizeof(maxWorkspaceSize));
+    check_status(hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                          &maxWorkspaceSize, sizeof(maxWorkspaceSize)), "hipblasLtMatmulPreferenceSetAttribute");
 
     void* d_workspace = nullptr;
-    hipMalloc(&d_workspace, maxWorkspaceSize);
-    hipMemset(d_workspace, 0, maxWorkspaceSize);
+    check_status(hipMalloc(&d_workspace, maxWorkspaceSize), "hipMalloc");
+    check_status(hipMemset(d_workspace, 0, maxWorkspaceSize), "hipMemset");
 
     // 6. Query Heuristic Algorithm
     hipblasLtMatmulHeuristicResult_t heuristicResult;
     int returnedResults = 0;
-    status = hipblasLtMatmulAlgoGetHeuristic(handle, matmulDesc, matA, matB, matC, matD,
+    const auto status = hipblasLtMatmulAlgoGetHeuristic(handle, matmulDesc, matA, matB, matC, matD,
                                              pref, 1, &heuristicResult, &returnedResults);
+    check_status(status, "hipblasLtMatmulAlgoGetHeuristic");
     std::cout << "[+] Heuristic search: returned " << returnedResults << " candidates (status=" << status << ")\n";
 
     // 7. Setup Events for Timing
     hipEvent_t start = nullptr, stop = nullptr;
-    hipEventCreate(&start);
-    hipEventCreate(&stop);
+    check_status(hipEventCreate(&start), "hipEventCreate");
+    check_status(hipEventCreate(&stop), "hipEventCreate");
 
     float alpha = 1.0f;
     float beta = 0.0f;
 
     std::cout << "[+] Launching hipblasLtMatmul...\n";
-    hipEventRecord(start, 0);
+    check_status(hipEventRecord(start, 0), "hipEventRecord");
 
-    status = hipblasLtMatmul(
+    check_status(hipblasLtMatmul(
         handle,
         matmulDesc,
         &alpha,
@@ -112,15 +142,13 @@ int main(int argc, char* argv[]) {
         d_workspace,
         maxWorkspaceSize,
         0
-    );
+    ), "hipblasLtMatmul");
 
-    hipEventRecord(stop, 0);
-    hipEventSynchronize(stop);
+    check_status(hipEventRecord(stop, 0), "hipEventRecord");
+    check_status(hipEventSynchronize(stop), "hipEventSynchronize");
 
     float elapsed_ms = 0.0f;
-    hipEventElapsedTime(&elapsed_ms, start, stop);
-
-    std::cout << "[+] hipblasLtMatmul execution status: " << status << "\n";
+    check_status(hipEventElapsedTime(&elapsed_ms, start, stop), "hipEventElapsedTime");
 
     // 8. Calculate Performance Metrics
     double flops = 2.0 * static_cast<double>(M) * static_cast<double>(N) * static_cast<double>(K);
@@ -134,68 +162,53 @@ int main(int argc, char* argv[]) {
               << "====================================================\n";
 
     // 9. Verify Numerical Results
-    hipMemcpy(h_D.data(), d_D, size_D, hipMemcpyDeviceToHost);
-
-    auto half_to_float = [](uint16_t h) -> float {
-        uint32_t sign = (h & 0x8000) << 16;
-        uint32_t exp  = (h & 0x7c00) >> 10;
-        uint32_t mant = (h & 0x03ff) << 13;
-        if (exp == 0x1f) {
-            exp = 0xff;
-        } else if (exp == 0) {
-            if (mant != 0) {
-                float val = std::ldexp((float)mant / (1 << 23), -14);
-                return (h & 0x8000) ? -val : val;
-            }
-            return (h & 0x8000) ? -0.0f : 0.0f;
-        } else {
-            exp = exp - 15 + 127;
-        }
-        uint32_t f_bits = sign | (exp << 23) | mant;
-        float res;
-        std::memcpy(&res, &f_bits, 4);
-        return res;
-    };
+    check_status(hipMemcpy(h_D.data(), d_D, size_D, hipMemcpyDeviceToHost), "hipMemcpy");
 
     std::cout << "\n[+] Verifying Numerical Correctness...\n";
-    float expected = static_cast<float>(K); // since A[i,k]=1.0, B[k,j]=1.0, alpha=1.0, beta=0.0
-    int errors = 0;
+    float expected = __half2float(__float2half_rn(static_cast<float>(K)));
+    size_t errors = 0;
     float max_diff = 0.0f;
-    for (int64_t i = 0; i < M * N; i++) {
-        float val = half_to_float(h_D[i]);
+    for (size_t i = 0; i < h_D.size(); i++) {
+        __half_raw raw{};
+        static_assert(sizeof(raw) == sizeof(h_D[i]));
+        std::memcpy(&raw, &h_D[i], sizeof(raw));
+        float val = __half2float(raw);
         float diff = std::abs(val - expected);
         if (diff > max_diff) max_diff = diff;
-        if (diff > 0.1f) {
+        if (!std::isfinite(val) || diff > 0.1f) {
             if (errors < 5) {
-                std::cerr << "[-] Mismatch at index " << i << ": got " << val 
+                std::cerr << "[-] Mismatch at index " << i << ": got " << val
                           << " (hex: 0x" << std::hex << h_D[i] << std::dec << "), expected " << expected << "\n";
             }
             errors++;
         }
     }
     if (errors == 0) {
-        std::cout << "[+] Verification PASSED! All " << (M * N) << " elements match expected " 
+        std::cout << "[+] Verification PASSED! All " << h_D.size() << " elements match expected "
                   << expected << " (Max diff: " << max_diff << ")\n";
     } else {
-        std::cerr << "[-] Verification FAILED! Total errors: " << errors << " / " << (M * N) 
+        std::cerr << "[-] Verification FAILED! Total errors: " << errors << " / " << h_D.size()
                   << " (Max diff: " << max_diff << ")\n";
     }
 
     // Cleanup
-    hipFree(d_A);
-    hipFree(d_B);
-    hipFree(d_C);
-    hipFree(d_D);
-    hipFree(d_workspace);
-    hipblasLtMatrixLayoutDestroy(matA);
-    hipblasLtMatrixLayoutDestroy(matB);
-    hipblasLtMatrixLayoutDestroy(matC);
-    hipblasLtMatrixLayoutDestroy(matD);
-    hipblasLtMatmulDescDestroy(matmulDesc);
-    hipblasLtMatmulPreferenceDestroy(pref);
-    hipEventDestroy(start);
-    hipEventDestroy(stop);
-    hipblasLtDestroy(handle);
+    check_status(hipFree(d_A), "hipFree");
+    check_status(hipFree(d_B), "hipFree");
+    check_status(hipFree(d_C), "hipFree");
+    check_status(hipFree(d_D), "hipFree");
+    check_status(hipFree(d_workspace), "hipFree");
+    check_status(hipblasLtMatrixLayoutDestroy(matA), "hipblasLtMatrixLayoutDestroy");
+    check_status(hipblasLtMatrixLayoutDestroy(matB), "hipblasLtMatrixLayoutDestroy");
+    check_status(hipblasLtMatrixLayoutDestroy(matC), "hipblasLtMatrixLayoutDestroy");
+    check_status(hipblasLtMatrixLayoutDestroy(matD), "hipblasLtMatrixLayoutDestroy");
+    check_status(hipblasLtMatmulDescDestroy(matmulDesc), "hipblasLtMatmulDescDestroy");
+    check_status(hipblasLtMatmulPreferenceDestroy(pref), "hipblasLtMatmulPreferenceDestroy");
+    check_status(hipEventDestroy(start), "hipEventDestroy");
+    check_status(hipEventDestroy(stop), "hipEventDestroy");
+    check_status(hipblasLtDestroy(handle), "hipblasLtDestroy");
 
-    return (status == HIPBLAS_STATUS_SUCCESS) ? 0 : 1;
+    return errors == 0 ? 0 : 1;
+} catch (const std::exception& ex) {
+    std::cerr << "[-] " << ex.what() << '\n';
+    return 1;
 }
